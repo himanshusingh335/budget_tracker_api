@@ -76,10 +76,22 @@ def get_category_averages(
 ):
     """Average monthly spend and budget per category over the `months` months ending at end_month/end_year.
 
-    Sums are divided by `months`, so months with no spend count as zero. The last row is
-    Category "Total". AvgBudget is null for categories with no budget in the window.
+    Sums are divided by the number of months in the window, so months with no spend count
+    as zero. Months before tracking began (first transaction or budget) are dropped from the
+    window; `Months` is the divisor actually used. The last row is Category "Total".
+    AvgBudget is null for categories with no budget in the window.
     """
     window = _month_window(end_month, end_year, months)
+    first = db.execute(
+        "SELECT MIN(ym) FROM ("
+        " SELECT MIN(Year * 100 + Month) AS ym FROM budget_tracker"
+        " UNION ALL"
+        " SELECT MIN(2000 * 100 + CAST(substr(MonthYear, 4, 2) AS INTEGER) * 100"
+        "            + CAST(substr(MonthYear, 1, 2) AS INTEGER)) FROM budget_set)"
+    ).fetchone()[0]
+    if first is not None:
+        window = [(y, m) for y, m in window if y * 100 + m >= first] or window[-1:]
+    months = len(window)
     (sy, sm), (ey, em) = window[0], window[-1]
 
     spent = {
@@ -105,6 +117,7 @@ def get_category_averages(
             Category=cat,
             AvgSpent=round((spent.get(cat) or 0.0) / months, 2),
             AvgBudget=round(budget[cat] / months, 2) if cat in budget else None,
+            Months=months,
         )
         for cat in sorted(set(spent) | set(budget))
     ]
@@ -113,6 +126,7 @@ def get_category_averages(
         Category="Total",
         AvgSpent=round(sum(spent.values()) / months, 2),
         AvgBudget=round(sum(budget.values()) / months, 2) if budget else None,
+        Months=months,
     ))
     return rows
 

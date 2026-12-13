@@ -38,3 +38,4 @@ class CategoryAverage(BaseModel):
     Category: str
     AvgSpent: float
     AvgBudget: float | None
+    Months: int
