@@ -348,6 +348,10 @@
     .chart-tip b { display: block; font-size: 12px; margin-bottom: 2px; }
     .chart-caption { font-size: 11px; color: var(--muted); margin-top: 8px; text-align: center; }
     .cat-bar-row.total .cat-bar-name { font-weight: 700; }
+    .chip-row { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; margin-bottom: 12px; padding-bottom: 2px; }
+    .chip-row::-webkit-scrollbar { display: none; }
+    .chip { flex-shrink: 0; background: var(--card); border: 1px solid var(--border); color: var(--muted); font-size: 12px; font-weight: 600; padding: 6px 12px; border-radius: 16px; cursor: pointer; white-space: nowrap; }
+    .chip.active { background: rgba(200,150,90,0.18); border-color: var(--primary); color: var(--primary); }
 
     /* ── Utilities ── */
     .loading { text-align: center; padding: 32px 16px; color: var(--muted); }
@@ -417,6 +421,7 @@
       <div class="section-label">Spend vs Budget</div>
       <div class="seg" id="trend-seg"></div>
     </div>
+    <div class="chip-row" id="trend-cat" role="tablist" aria-label="Category"></div>
     <div class="stat-row">
       <div class="stat-card"><div class="slabel">Total spent</div><div class="svalue c-red" id="t-total">—</div></div>
       <div class="stat-card"><div class="slabel">Avg / month</div><div class="svalue c-purple" id="t-avg">—</div></div>
@@ -753,6 +758,22 @@ const TREND_OPTS = [12, 24, 36];
 const AVG_OPTS   = [3, 6, 12, 24, 36];
 let trendMonths = TREND_OPTS.includes(+localStorage.getItem('trendMonths')) ? +localStorage.getItem('trendMonths') : 12;
 let avgMonths   = AVG_OPTS.includes(+localStorage.getItem('avgMonths'))     ? +localStorage.getItem('avgMonths')   : 3;
+// '' means all categories (Total).
+let trendCat    = CATEGORIES.includes(localStorage.getItem('trendCat')) ? localStorage.getItem('trendCat') : '';
+
+function renderCatChips() {
+  const el = document.getElementById('trend-cat');
+  el.innerHTML = ['', ...CATEGORIES].map(c =>
+    `<button class="chip${c === trendCat ? ' active' : ''}" role="tab" aria-selected="${c === trendCat}" data-cat="${esc(c)}">${c ? esc(c) : 'Total'}</button>`).join('');
+  el.onclick = e => {
+    const b = e.target.closest('.chip');
+    if (!b || b.dataset.cat === trendCat) return;
+    trendCat = b.dataset.cat;
+    localStorage.setItem('trendCat', trendCat);
+    renderCatChips();
+    loadTrendChart();
+  };
+}
 
 function renderSeg(id, opts, current, onPick) {
   const el = document.getElementById(id);
@@ -791,6 +812,7 @@ function loadTrends() {
     trendMonths = n; localStorage.setItem('trendMonths', n); bindTrend(); loadTrendChart();
   });
   bindTrend();
+  renderCatChips();
   const bindAvg = () => renderSeg('avg-seg', AVG_OPTS, avgMonths, n => {
     avgMonths = n; localStorage.setItem('avgMonths', n); bindAvg(); loadAverages();
   });
@@ -804,7 +826,8 @@ async function loadTrendChart() {
   el.innerHTML = '<div class="loading"><span class="spinner"></span>Loading…</div>';
   ['t-total','t-avg','t-over'].forEach(id => document.getElementById(id).textContent = '—');
   try {
-    const pts = await api('GET', `/summary/trend?end_month=${month}&end_year=${year}&months=${trendMonths}`) || [];
+    const pts = await api('GET', `/summary/trend?end_month=${month}&end_year=${year}&months=${trendMonths}` +
+      (trendCat ? `&category=${encodeURIComponent(trendCat)}` : '')) || [];
     // Trim leading months with no spend and no budget (before tracking started).
     const first = pts.findIndex(p => p.Spent > 0 || p.Budget != null);
     const data = first < 0 ? [] : pts.slice(first);
@@ -820,7 +843,7 @@ async function loadTrendChart() {
     overEl.className = 'svalue ' + (over ? 'c-red' : 'c-green');
 
     el.innerHTML = renderTrendSvg(data) +
-      (data.length < pts.length ? `<div class="chart-caption">Tracking starts ${myLabel(data[0].MonthYear, true)}</div>` : '');
+      (data.length < pts.length ? `<div class="chart-caption">${trendCat ? esc(trendCat) + ' data' : 'Tracking'} starts ${myLabel(data[0].MonthYear, true)}</div>` : '');
     bindTrendHover(el, data);
   } catch (e) {
     el.innerHTML = `<div class="empty">${esc(e.message)}</div>`;

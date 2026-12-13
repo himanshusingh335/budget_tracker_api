@@ -31,20 +31,24 @@ def get_spend_trend(
     end_month: int,
     end_year: int,
     months: Annotated[int, Query(ge=1, le=60)] = 12,
+    category: str | None = None,
 ):
-    """Total spend and total budget per month for the `months` months ending at end_month/end_year.
+    """Spend and budget per month for the `months` months ending at end_month/end_year.
 
-    Budget is null for months with no budget set. Amounts are plain numbers.
+    Totals across all categories by default; pass `category` to restrict both to one
+    category. Budget is null for months with no budget set. Amounts are plain numbers.
     """
     window = _month_window(end_month, end_year, months)
     (sy, sm), (ey, em) = window[0], window[-1]
+    cat_sql = " AND Category = ?" if category else ""
+    cat_arg = [category] if category else []
 
     spent = {
         (r["Year"], r["Month"]): r["Total"]
         for r in db.execute(
             "SELECT Year, Month, SUM(Expenditure) AS Total FROM budget_tracker "
-            "WHERE Year * 100 + Month BETWEEN ? AND ? GROUP BY Year, Month",
-            (sy * 100 + sm, ey * 100 + em),
+            f"WHERE Year * 100 + Month BETWEEN ? AND ?{cat_sql} GROUP BY Year, Month",
+            (sy * 100 + sm, ey * 100 + em, *cat_arg),
         )
     }
     keys = [_month_year(y, m) for y, m in window]
@@ -52,8 +56,8 @@ def get_spend_trend(
         r["MonthYear"]: r["Total"]
         for r in db.execute(
             f"SELECT MonthYear, SUM(Budget) AS Total FROM budget_set "
-            f"WHERE MonthYear IN ({','.join('?' * len(keys))}) GROUP BY MonthYear",
-            keys,
+            f"WHERE MonthYear IN ({','.join('?' * len(keys))}){cat_sql} GROUP BY MonthYear",
+            [*keys, *cat_arg],
         )
     }
 
