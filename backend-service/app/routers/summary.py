@@ -1,16 +1,120 @@
 import sqlite3
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.database import get_db
-from app.models.budget import SummaryRow
+from app.models.budget import CategoryAverage, SummaryRow, TrendPoint
 
 router = APIRouter(prefix="/summary", tags=["Summary"])
 
 
 def format_currency(value: float) -> str:
     return f"₹ {value:.2f}"
+
+
+def _month_window(end_month: int, end_year: int, months: int) -> list[tuple[int, int]]:
+    """Return (year, month) pairs for the `months` months ending at end_month/end_year, oldest first."""
+    if not 1 <= end_month <= 12:
+        raise HTTPException(status_code=422, detail="end_month must be 1-12")
+    idx = end_year * 12 + (end_month - 1)
+    return [((i // 12), (i % 12) + 1) for i in range(idx - months + 1, idx + 1)]
+
+
+def _month_year(year: int, month: int) -> str:
+    return f"{month:02d}/{year % 100:02d}"
+
+
+@router.get("/trend", response_model=list[TrendPoint], operation_id="get_spend_trend")
+def get_spend_trend(
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+    end_month: int,
+    end_year: int,
+    months: Annotated[int, Query(ge=1, le=60)] = 12,
+):
+    """Total spend and total budget per month for the `months` months ending at end_month/end_year.
+
+    Budget is null for months with no budget set. Amounts are plain numbers.
+    """
+    window = _month_window(end_month, end_year, months)
+    (sy, sm), (ey, em) = window[0], window[-1]
+
+    spent = {
+        (r["Year"], r["Month"]): r["Total"]
+        for r in db.execute(
+            "SELECT Year, Month, SUM(Expenditure) AS Total FROM budget_tracker "
+            "WHERE Year * 100 + Month BETWEEN ? AND ? GROUP BY Year, Month",
+            (sy * 100 + sm, ey * 100 + em),
+        )
+    }
+    keys = [_month_year(y, m) for y, m in window]
+    budget = {
+        r["MonthYear"]: r["Total"]
+        for r in db.execute(
+            f"SELECT MonthYear, SUM(Budget) AS Total FROM budget_set "
+            f"WHERE MonthYear IN ({','.join('?' * len(keys))}) GROUP BY MonthYear",
+            keys,
+        )
+    }
+
+    return [
+        TrendPoint(
+            MonthYear=key,
+            Spent=round(spent.get((y, m)) or 0.0, 2),
+            Budget=round(budget[key], 2) if key in budget else None,
+        )
+        for (y, m), key in zip(window, keys)
+    ]
+
+
+@router.get("/averages", response_model=list[CategoryAverage], operation_id="get_category_averages")
+def get_category_averages(
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+    end_month: int,
+    end_year: int,
+    months: Annotated[int, Query(ge=1, le=60)] = 3,
+):
+    """Average monthly spend and budget per category over the `months` months ending at end_month/end_year.
+
+    Sums are divided by `months`, so months with no spend count as zero. The last row is
+    Category "Total". AvgBudget is null for categories with no budget in the window.
+    """
+    window = _month_window(end_month, end_year, months)
+    (sy, sm), (ey, em) = window[0], window[-1]
+
+    spent = {
+        r["Category"]: r["Total"]
+        for r in db.execute(
+            "SELECT Category, SUM(Expenditure) AS Total FROM budget_tracker "
+            "WHERE Year * 100 + Month BETWEEN ? AND ? GROUP BY Category",
+            (sy * 100 + sm, ey * 100 + em),
+        )
+    }
+    keys = [_month_year(y, m) for y, m in window]
+    budget = {
+        r["Category"]: r["Total"]
+        for r in db.execute(
+            f"SELECT Category, SUM(Budget) AS Total FROM budget_set "
+            f"WHERE MonthYear IN ({','.join('?' * len(keys))}) GROUP BY Category",
+            keys,
+        )
+    }
+
+    rows = [
+        CategoryAverage(
+            Category=cat,
+            AvgSpent=round((spent.get(cat) or 0.0) / months, 2),
+            AvgBudget=round(budget[cat] / months, 2) if cat in budget else None,
+        )
+        for cat in sorted(set(spent) | set(budget))
+    ]
+    rows.sort(key=lambda r: r.AvgSpent, reverse=True)
+    rows.append(CategoryAverage(
+        Category="Total",
+        AvgSpent=round(sum(spent.values()) / months, 2),
+        AvgBudget=round(sum(budget.values()) / months, 2) if budget else None,
+    ))
+    return rows
 
 
 @router.get("/{month}/{year}", response_model=list[SummaryRow], operation_id="get_summary")

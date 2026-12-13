@@ -26,3 +26,15 @@ class SummaryRow(BaseModel):
     Budget: str
     Expenditure: str
     Difference: str
+
+
+class TrendPoint(BaseModel):
+    MonthYear: str
+    Spent: float
+    Budget: float | None
+
+
+class CategoryAverage(BaseModel):
+    Category: str
+    AvgSpent: float
+    AvgBudget: float | None
