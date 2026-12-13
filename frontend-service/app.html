@@ -328,6 +328,27 @@
     .bar-track { height: 3px; background: var(--border); border-radius: 2px; overflow: hidden; }
     .bar-fill { height: 100%; border-radius: 2px; }
 
+    /* ── Trends ── */
+    .seg { display: flex; background: var(--bg); border: 1px solid var(--border); border-radius: 9px; padding: 2px; gap: 2px; }
+    .seg-btn { flex: 1; background: none; border: none; color: var(--muted); font-size: 12px; font-weight: 600; padding: 6px 8px; border-radius: 7px; cursor: pointer; font-variant-numeric: tabular-nums; }
+    .seg-btn.active { background: rgba(200,150,90,0.18); color: var(--primary); }
+    .trend-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
+    .trend-head .section-label { margin-bottom: 0; }
+    .trend-head .seg { flex: 0 1 auto; }
+    .chart-legend { display: flex; gap: 14px; font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+    .chart-legend i { display: inline-block; width: 14px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 5px; }
+    .chart-wrap { position: relative; }
+    .chart-wrap svg { display: block; width: 100%; height: auto; touch-action: pan-y; }
+    .chart-tip {
+      position: absolute; top: 4px; pointer-events: none; display: none;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      padding: 7px 9px; font-size: 11px; line-height: 1.55; white-space: nowrap;
+      font-variant-numeric: tabular-nums; box-shadow: 0 4px 14px rgba(0,0,0,0.5);
+    }
+    .chart-tip b { display: block; font-size: 12px; margin-bottom: 2px; }
+    .chart-caption { font-size: 11px; color: var(--muted); margin-top: 8px; text-align: center; }
+    .cat-bar-row.total .cat-bar-name { font-weight: 700; }
+
     /* ── Utilities ── */
     .loading { text-align: center; padding: 32px 16px; color: var(--muted); }
     .spinner { display: inline-block; width: 22px; height: 22px; border: 2px solid var(--border); border-top-color: var(--primary); border-radius: 50%; animation: spin 0.75s linear infinite; vertical-align: middle; margin-right: 8px; }
@@ -390,6 +411,26 @@
     <div id="bank-list"><div class="loading"><span class="spinner"></span>Loading…</div></div>
   </div>
 
+  <!-- Trends (multi-month charts, ending at the header month) -->
+  <div class="tab-panel" id="panel-trends">
+    <div class="trend-head">
+      <div class="section-label">Spend vs Budget</div>
+      <div class="seg" id="trend-seg"></div>
+    </div>
+    <div class="stat-row">
+      <div class="stat-card"><div class="slabel">Total spent</div><div class="svalue c-red" id="t-total">—</div></div>
+      <div class="stat-card"><div class="slabel">Avg / month</div><div class="svalue c-purple" id="t-avg">—</div></div>
+      <div class="stat-card"><div class="slabel">Over budget</div><div class="svalue" id="t-over">—</div></div>
+    </div>
+    <div class="card" id="trend-chart"><div class="loading"><span class="spinner"></span>Loading…</div></div>
+
+    <div class="trend-head" style="margin-top:20px">
+      <div class="section-label">Avg / Month by Category</div>
+      <div class="seg" id="avg-seg"></div>
+    </div>
+    <div class="card" id="avg-body"><div class="loading"><span class="spinner"></span>Loading…</div></div>
+  </div>
+
   <!-- Penny -->
   <div class="tab-panel" id="panel-penny">
     <div class="chat-toolbar">
@@ -418,6 +459,7 @@
   <button class="nav-btn active" data-tab="summary">Summary</button>
   <button class="nav-btn" data-tab="transactions">Spend</button>
   <button class="nav-btn" data-tab="budget">Budget</button>
+  <button class="nav-btn" data-tab="trends">Trends</button>
   <button class="nav-btn" data-tab="bank">Bank</button>
   <button class="nav-btn" data-tab="penny">Penny</button>
 </nav>
@@ -587,6 +629,7 @@ function refreshTab() {
   else if (tab === 'transactions') loadTx();
   else if (tab === 'budget')  loadBudget();
   else if (tab === 'bank')    loadBank();
+  else if (tab === 'trends')  loadTrends();
   else if (tab === 'penny' && pennyHistoryLoadedFor !== pennySessionId) loadPennyHistory(pennySessionId);
 }
 
@@ -701,6 +744,212 @@ async function loadSummary() {
     document.getElementById('summary-body').innerHTML = html;
   } catch (e) {
     document.getElementById('summary-body').innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
+}
+
+// ── Trends ────────────────────────────────────────────────────────────────────
+
+const TREND_OPTS = [12, 24, 36];
+const AVG_OPTS   = [3, 6, 12, 24, 36];
+let trendMonths = TREND_OPTS.includes(+localStorage.getItem('trendMonths')) ? +localStorage.getItem('trendMonths') : 12;
+let avgMonths   = AVG_OPTS.includes(+localStorage.getItem('avgMonths'))     ? +localStorage.getItem('avgMonths')   : 3;
+
+function renderSeg(id, opts, current, onPick) {
+  const el = document.getElementById(id);
+  el.innerHTML = opts.map(n => `<button class="seg-btn${n === current ? ' active' : ''}" data-n="${n}">${n}M</button>`).join('');
+  el.onclick = e => {
+    const b = e.target.closest('.seg-btn');
+    if (b) onPick(+b.dataset.n);
+  };
+}
+
+// "MM/YY" → "Mon 'YY"
+function myLabel(my, long) {
+  const [m, y] = my.split('/').map(Number);
+  return long ? `${MONTHS[m-1]} 20${String(y).padStart(2,'0')}` : `${MONTHS[m-1].slice(0,3)} '${String(y).padStart(2,'0')}`;
+}
+
+// Compact Indian-style rupee label for axis ticks: ₹950, ₹12k, ₹1.2L, ₹1.5Cr
+function fmtCompact(v) {
+  const a = Math.abs(v);
+  const t = (x, s) => '₹' + (+x.toFixed(x < 10 ? 1 : 0)) + s;
+  if (a >= 1e7) return t(v / 1e7, 'Cr');
+  if (a >= 1e5) return t(v / 1e5, 'L');
+  if (a >= 1e3) return t(v / 1e3, 'k');
+  return '₹' + Math.round(v);
+}
+
+function niceMax(v) {
+  if (v <= 0) return 1000;
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  for (const m of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p;
+  return 10 * p;
+}
+
+function loadTrends() {
+  const bindTrend = () => renderSeg('trend-seg', TREND_OPTS, trendMonths, n => {
+    trendMonths = n; localStorage.setItem('trendMonths', n); bindTrend(); loadTrendChart();
+  });
+  bindTrend();
+  const bindAvg = () => renderSeg('avg-seg', AVG_OPTS, avgMonths, n => {
+    avgMonths = n; localStorage.setItem('avgMonths', n); bindAvg(); loadAverages();
+  });
+  bindAvg();
+  loadTrendChart();
+  loadAverages();
+}
+
+async function loadTrendChart() {
+  const el = document.getElementById('trend-chart');
+  el.innerHTML = '<div class="loading"><span class="spinner"></span>Loading…</div>';
+  ['t-total','t-avg','t-over'].forEach(id => document.getElementById(id).textContent = '—');
+  try {
+    const pts = await api('GET', `/summary/trend?end_month=${month}&end_year=${year}&months=${trendMonths}`) || [];
+    // Trim leading months with no spend and no budget (before tracking started).
+    const first = pts.findIndex(p => p.Spent > 0 || p.Budget != null);
+    const data = first < 0 ? [] : pts.slice(first);
+    if (!data.length) { el.innerHTML = '<div class="empty">No data in this period</div>'; return; }
+
+    const total = data.reduce((a, p) => a + p.Spent, 0);
+    const over = data.filter(p => p.Budget != null && p.Spent > p.Budget).length;
+    const withBudget = data.filter(p => p.Budget != null).length;
+    document.getElementById('t-total').textContent = fmt(total);
+    document.getElementById('t-avg').textContent = fmt(total / data.length);
+    const overEl = document.getElementById('t-over');
+    overEl.textContent = `${over} / ${withBudget} mo`;
+    overEl.className = 'svalue ' + (over ? 'c-red' : 'c-green');
+
+    el.innerHTML = renderTrendSvg(data) +
+      (data.length < pts.length ? `<div class="chart-caption">Tracking starts ${myLabel(data[0].MonthYear, true)}</div>` : '');
+    bindTrendHover(el, data);
+  } catch (e) {
+    el.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+  }
+}
+
+const TREND_GEOM = { W: 640, H: 260, L: 46, R: 12, T: 12, B: 26 };
+
+function renderTrendSvg(data) {
+  const { W, H, L, R, T, B } = TREND_GEOM;
+  const n = data.length;
+  const ymax = niceMax(Math.max(...data.map(p => Math.max(p.Spent, p.Budget || 0))));
+  const x = i => L + (n === 1 ? (W - L - R) / 2 : i * (W - L - R) / (n - 1));
+  const y = v => T + (H - T - B) * (1 - v / ymax);
+
+  let g = '';
+  for (let k = 0; k <= 4; k++) {
+    const v = ymax * k / 4, yy = y(v).toFixed(1);
+    g += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="var(--border)" stroke-width="1"/>
+          <text x="${L - 6}" y="${(+yy + 3.5).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="10">${fmtCompact(v)}</text>`;
+  }
+  const step = Math.max(1, Math.ceil(n / 6));
+  data.forEach((p, i) => {
+    if ((n - 1 - i) % step === 0)
+      g += `<text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="${n > 1 && i === n - 1 ? 'end' : n > 1 && i === 0 ? 'start' : 'middle'}" fill="var(--muted)" font-size="10">${myLabel(p.MonthYear)}</text>`;
+  });
+
+  // Budget: dashed, broken where no budget was set.
+  let bpath = '', pen = false;
+  data.forEach((p, i) => {
+    if (p.Budget == null) { pen = false; return; }
+    bpath += `${pen ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.Budget).toFixed(1)}`;
+    pen = true;
+  });
+  const spath = data.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.Spent).toFixed(1)}`).join('');
+  const r = n > 24 ? 2.2 : 3;
+  const dots = data.map((p, i) => {
+    const overB = p.Budget != null && p.Spent > p.Budget;
+    return `<circle cx="${x(i).toFixed(1)}" cy="${y(p.Spent).toFixed(1)}" r="${overB ? r + 0.8 : r}" fill="${overB ? 'var(--danger)' : 'var(--primary)'}"/>`;
+  }).join('');
+
+  return `<div class="chart-legend">
+      <span><i style="border-color:var(--primary)"></i>Spent</span>
+      <span><i style="border-color:var(--muted);border-top-style:dashed"></i>Budget</span>
+      <span><i style="border-color:var(--danger);width:6px;height:6px;border-radius:50%;border-width:3px"></i>Over budget</span>
+    </div>
+    <div class="chart-wrap">
+    <svg viewBox="0 0 ${W} ${H}" font-family="-apple-system,BlinkMacSystemFont,sans-serif">
+      ${g}
+      <path d="${bpath}" fill="none" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="5 4"/>
+      <path d="${spath}" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linejoin="round"/>
+      ${dots}
+      <line class="xhair" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="var(--text)" stroke-opacity="0.35" stroke-width="1" style="display:none"/>
+      <rect class="hit" x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/>
+    </svg>
+    <div class="chart-tip"></div>
+    </div>`;
+}
+
+function bindTrendHover(el, data) {
+  const { W, L, R } = TREND_GEOM;
+  const svg = el.querySelector('svg'), tip = el.querySelector('.chart-tip');
+  const xh = svg.querySelector('.xhair'), hit = svg.querySelector('.hit');
+  const n = data.length;
+  const move = e => {
+    const box = svg.getBoundingClientRect();
+    const sx = (e.clientX - box.left) * W / box.width;
+    const i = n === 1 ? 0 : Math.max(0, Math.min(n - 1, Math.round((sx - L) / ((W - L - R) / (n - 1)))));
+    const p = data[i];
+    const px = n === 1 ? L + (W - L - R) / 2 : L + i * (W - L - R) / (n - 1);
+    xh.setAttribute('x1', px); xh.setAttribute('x2', px); xh.style.display = '';
+    const diff = p.Budget != null ? p.Budget - p.Spent : null;
+    tip.innerHTML = `<b>${myLabel(p.MonthYear, true)}</b>
+      Spent <span style="float:right;margin-left:12px">${fmt(p.Spent)}</span><br>
+      Budget <span style="float:right;margin-left:12px">${p.Budget != null ? fmt(p.Budget) : '—'}</span>
+      ${diff != null ? `<br>${diff >= 0 ? 'Left' : 'Over'} <span style="float:right;margin-left:12px;color:${diff >= 0 ? 'var(--success)' : 'var(--danger)'}">${fmt(Math.abs(diff))}</span>` : ''}`;
+    tip.style.display = 'block';
+    const cx = px * box.width / W, tw = tip.offsetWidth;
+    tip.style.left = (cx + 10 + tw > box.width ? cx - 10 - tw : cx + 10) + 'px';
+  };
+  const leave = () => { tip.style.display = 'none'; xh.style.display = 'none'; };
+  hit.addEventListener('pointermove', move);
+  hit.addEventListener('pointerdown', move);
+  hit.addEventListener('pointerleave', leave);
+}
+
+async function loadAverages() {
+  const el = document.getElementById('avg-body');
+  el.innerHTML = '<div class="loading"><span class="spinner"></span>Loading…</div>';
+  // Skip the unfinished current month: if the header month is the current month
+  // (or later), the window ends the month before it.
+  const now = new Date();
+  let em = month, ey = year;
+  const skipped = year * 12 + month >= now.getFullYear() * 12 + now.getMonth() + 1;
+  if (skipped) {
+    em = now.getMonth(); ey = now.getFullYear();
+    if (em < 1) { em = 12; ey--; }
+  }
+  const endLabel = `${MONTHS[em - 1].slice(0,3)} ${ey}`;
+  try {
+    const rows = await api('GET', `/summary/averages?end_month=${em}&end_year=${ey}&months=${avgMonths}`) || [];
+    const total = rows.find(r => r.Category === 'Total');
+    // The backend drops months before tracking began; use the window it actually averaged over.
+    const used = total ? total.Months : avgMonths;
+    const startIdx = ey * 12 + (em - 1) - (used - 1);
+    const startLabel = `${MONTHS[startIdx % 12].slice(0,3)} ${Math.floor(startIdx / 12)}`;
+    const cats = rows.filter(r => r.Category !== 'Total' && (r.AvgSpent > 0 || r.AvgBudget));
+    if (!cats.length) { el.innerHTML = '<div class="empty">No spend in this period</div>'; return; }
+    const maxV = Math.max(...cats.map(r => Math.max(r.AvgSpent, r.AvgBudget || 0)));
+
+    const row = (r, isTotal) => {
+      const overB = r.AvgBudget != null && r.AvgSpent > r.AvgBudget;
+      const w = isTotal ? (r.AvgBudget ? Math.min(r.AvgSpent / r.AvgBudget, 1) : 1) : r.AvgSpent / maxV;
+      const bw = !isTotal && r.AvgBudget ? r.AvgBudget / maxV : null;
+      return `<div class="cat-bar-row${isTotal ? ' total' : ''}">
+        <div class="cat-bar-head">
+          <span class="cat-bar-name">${esc(r.Category)}</span>
+          <span class="cat-bar-meta" style="color:${overB ? 'var(--danger)' : 'var(--muted)'}">${fmt(r.AvgSpent)}${r.AvgBudget != null ? `<span style="color:var(--border)"> / </span>${fmt(r.AvgBudget)}` : ''}</span>
+        </div>
+        <div class="bar-track" style="position:relative">
+          <div class="bar-fill" style="width:${(w * 100).toFixed(1)}%;background:${overB ? 'var(--danger)' : 'var(--primary)'}"></div>
+          ${bw != null ? `<div title="Avg budget" style="position:absolute;top:0;bottom:0;left:calc(${(bw * 100).toFixed(1)}% - 1px);width:2px;background:var(--text);opacity:0.5"></div>` : ''}
+        </div>
+      </div>`;
+    };
+    el.innerHTML = (total ? row(total, true) : '') + cats.map(r => row(r, false)).join('') +
+      `<div class="chart-caption">${used === 1 ? endLabel : `${startLabel} – ${endLabel}`} (${used} mo${used < avgMonths ? ', tracking starts here' : ''}) · avg spend / avg budget per month${skipped ? ' · current month excluded' : ''}</div>`;
+  } catch (e) {
+    el.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
   }
 }
 
