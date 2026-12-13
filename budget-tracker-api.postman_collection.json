@@ -68,6 +68,75 @@
                 },
                 "description": "Path params: month (1-12), year (e.g. 2023). Returns per-category Budget/Expenditure/Difference rows plus a Total row. 404 if no budget data exists for that month."
               }
+            },
+            {
+              "name": "Get spend trend (spend vs budget by month)",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/summary/trend?end_month=12&end_year=2026&months=12",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "summary",
+                    "trend"
+                  ],
+                  "query": [
+                    {
+                      "key": "end_month",
+                      "value": "12"
+                    },
+                    {
+                      "key": "end_year",
+                      "value": "2026"
+                    },
+                    {
+                      "key": "months",
+                      "value": "12"
+                    },
+                    {
+                      "key": "category",
+                      "value": "Food",
+                      "disabled": true
+                    }
+                  ]
+                },
+                "description": "Monthly spend vs budget for the `months` months ending at end_month/end_year, oldest first. Query params: end_month (1-12, required), end_year (required), months (1-60, default 12), category (optional, e.g. Food; omit for the total across all categories; the request has it disabled, so it returns the total until you tick it). Returns [{MonthYear (MM/YY), Spent (number, 0 if no spend), Budget (number, or null if no budget was set that month)}]. Amounts are plain numbers, not \u20b9 strings. 422 if end_month is out of range. Feeds the frontend's Trends tab line chart. Not exposed as an MCP tool."
+              }
+            },
+            {
+              "name": "Get category averages",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{baseUrl}}/summary/averages?end_month=11&end_year=2026&months=3",
+                  "host": [
+                    "{{baseUrl}}"
+                  ],
+                  "path": [
+                    "summary",
+                    "averages"
+                  ],
+                  "query": [
+                    {
+                      "key": "end_month",
+                      "value": "11"
+                    },
+                    {
+                      "key": "end_year",
+                      "value": "2026"
+                    },
+                    {
+                      "key": "months",
+                      "value": "3"
+                    }
+                  ]
+                },
+                "description": "Average monthly spend and budget per category over the `months` months ending at end_month/end_year. Query params: end_month (1-12, required), end_year (required), months (1-60, default 3). Sums are divided by the number of months in the window, so months with no spend count as zero. Months before tracking began are dropped, and Months is the divisor actually used. Returns [{Category, AvgSpent, AvgBudget (null if no budget in the window), Months}] sorted by AvgSpent descending, with a final Category \"Total\" row. The frontend passes the month before the current one, so the unfinished month is excluded. Feeds the Trends tab category bars. Not exposed as an MCP tool."
+              }
             }
           ]
         },
@@ -624,6 +693,75 @@
                   ]
                 },
                 "description": "Path params: month (1-12), year (e.g. 2023). Returns per-category Budget/Expenditure/Difference rows plus a Total row. 404 if no budget data exists for that month."
+              }
+            },
+            {
+              "name": "Get spend trend (spend vs budget by month)",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{piBaseUrl}}/summary/trend?end_month=12&end_year=2026&months=12",
+                  "host": [
+                    "{{piBaseUrl}}"
+                  ],
+                  "path": [
+                    "summary",
+                    "trend"
+                  ],
+                  "query": [
+                    {
+                      "key": "end_month",
+                      "value": "12"
+                    },
+                    {
+                      "key": "end_year",
+                      "value": "2026"
+                    },
+                    {
+                      "key": "months",
+                      "value": "12"
+                    },
+                    {
+                      "key": "category",
+                      "value": "Food",
+                      "disabled": true
+                    }
+                  ]
+                },
+                "description": "Monthly spend vs budget for the `months` months ending at end_month/end_year, oldest first. Query params: end_month (1-12, required), end_year (required), months (1-60, default 12), category (optional, e.g. Food; omit for the total across all categories; the request has it disabled, so it returns the total until you tick it). Returns [{MonthYear (MM/YY), Spent (number, 0 if no spend), Budget (number, or null if no budget was set that month)}]. Amounts are plain numbers, not \u20b9 strings. 422 if end_month is out of range. Feeds the frontend's Trends tab line chart. Not exposed as an MCP tool."
+              }
+            },
+            {
+              "name": "Get category averages",
+              "request": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{piBaseUrl}}/summary/averages?end_month=11&end_year=2026&months=3",
+                  "host": [
+                    "{{piBaseUrl}}"
+                  ],
+                  "path": [
+                    "summary",
+                    "averages"
+                  ],
+                  "query": [
+                    {
+                      "key": "end_month",
+                      "value": "11"
+                    },
+                    {
+                      "key": "end_year",
+                      "value": "2026"
+                    },
+                    {
+                      "key": "months",
+                      "value": "3"
+                    }
+                  ]
+                },
+                "description": "Average monthly spend and budget per category over the `months` months ending at end_month/end_year. Query params: end_month (1-12, required), end_year (required), months (1-60, default 3). Sums are divided by the number of months in the window, so months with no spend count as zero. Months before tracking began are dropped, and Months is the divisor actually used. Returns [{Category, AvgSpent, AvgBudget (null if no budget in the window), Months}] sorted by AvgSpent descending, with a final Category \"Total\" row. The frontend passes the month before the current one, so the unfinished month is excluded. Feeds the Trends tab category bars. Not exposed as an MCP tool."
               }
             }
           ]
