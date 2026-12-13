@@ -1,2 +1,8 @@
-__pycache__
+.venv/
+.git/
+__pycache__/
+*.py[cod]
+.DS_Store
 .env
+.env.*
+logs/

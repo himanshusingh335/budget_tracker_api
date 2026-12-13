@@ -6,7 +6,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
-COPY data/ ./data/
+RUN mkdir -p data
 COPY models/ ./models/
 
 # Bake the ONNX embedding model into the image so it's self-contained and
