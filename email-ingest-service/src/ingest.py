@@ -29,7 +29,7 @@ logger = logging.getLogger("email-ingest")
 IST = ZoneInfo("Asia/Kolkata")
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "2"))
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8502").rstrip("/")
-EXTRACT_MODEL = os.getenv("EXTRACT_MODEL", "google/gemini-2.5-flash")
+EXTRACT_MODEL = os.getenv("EXTRACT_MODEL", "google/gemini-3.1-flash-lite")
 MAX_BODY_CHARS = 4000
 
 # Every HDFC sender, SBI Card spend alerts, plus any "Credit Card" subject as a safety net.

@@ -166,7 +166,7 @@ flowchart LR
 - **Penny can read it** through `run_query`, but has no tool to change it.
 
 Configuration lives in the root `.env`: `GMAIL_USER`, `GMAIL_APP_PASSWORD`,
-`OPENROUTER_API_KEY` and `EXTRACT_MODEL` (default `google/gemini-2.5-flash`).
+`OPENROUTER_API_KEY` and `EXTRACT_MODEL` (default `google/gemini-3.1-flash-lite`).
 To run it locally against a natively running backend-service:
 
 ```bash
