@@ -32,10 +32,13 @@ BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8502").rstrip("/")
 EXTRACT_MODEL = os.getenv("EXTRACT_MODEL", "google/gemini-2.5-flash")
 MAX_BODY_CHARS = 4000
 
-# Same coverage as the old Hermes digest: every HDFC sender, plus any "Credit Card" subject as a safety net.
+# Every HDFC sender, SBI Card spend alerts, plus any "Credit Card" subject as a safety net.
 # Monthly SmartStatements are excluded up front; anything else non-transactional is rejected by the LLM.
+# SBI Card's onlinesbicard@ sender also sends OTP/login/Touch ID mails, so match the alert subject
+# ("Transaction Alert from SBI Card") to skip those without spending an LLM call.
 GMAIL_QUERIES = [
     f"from:hdfcbank -from:hdfcbanksmartstatement newer_than:{LOOKBACK_DAYS}d",
+    f'from:onlinesbicard@sbicard.com subject:"Transaction Alert" newer_than:{LOOKBACK_DAYS}d',
     f'subject:"Credit Card" newer_than:{LOOKBACK_DAYS}d',
 ]
 
@@ -49,7 +52,8 @@ Rules:
   money came in (refunds, reversals and incoming transfers are credits).
 - type: "UPI" for any UPI transaction — including UPI paid via a RuPay Credit Card; "Credit Card" for card
   swipes/online card payments; "Debit Card" for debit card or ATM use; "Net Banking" for NEFT/IMPS/RTGS/
-  net banking transfers; otherwise "Other".
+  net banking transfers; otherwise "Other". SBI Card alerts read "Rs.X spent on your SBI Credit Card
+  ending NNNN at MERCHANT on DD/MM/YY" — that is a "Credit Card" debit; amounts may contain commas.
 - description: the merchant or counterparty, as a human would name it. Prefer the readable name in
   parentheses over a masked VPA (e.g. "VPA ****2648@ptybl (DroptheQ)" -> "DroptheQ"). If only a VPA is
   given, use the VPA. Strip prefixes like "PAY*" only when the rest is clearly the merchant name.
