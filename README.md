@@ -7,7 +7,8 @@ A personal budget tracker split into independently deployed services, plus a dai
 - **backend-service** (FastAPI, port `8502`) — owns the SQLite database (`data/budget.db`, tables `budget_set`, `budget_tracker` and `email_transactions`). Exposes REST routes under `/summary`, `/budget`, `/transactions`, `/query`, `/classify` and `/email-transactions`, and also mounts an MCP server at `/mcp` (via `fastapi-mcp`) so selected routes can be called as tools. `/email-transactions` is deliberately not one of them.
 - **agent-service** (FastAPI + LangGraph, port `8000`) — "Penny", an OpenRouter-backed LangChain agent that consumes backend-service's tools over MCP. Conversation state is checkpointed to Postgres. Data-mutating tools (adding/updating/deleting transactions or budgets) require human-in-the-loop confirmation; read-only tools do not.
 - **frontend-service** — the static `app.html` UI, served by nginx. Tabs: Summary, Spend, Budget, Bank (email-sourced, read-only) and Penny.
-- **email-ingest-service** — a one-shot job, not a server. It reads HDFC bank and SBI Card alert emails from Gmail, has an LLM extract each transaction, and POSTs them to backend-service. Host cron runs it daily. See [Email-sourced bank transactions](#email-sourced-bank-transactions).
+- **email-ingest-service** — a one-shot job, not a server. It reads HDFC bank and SBI Card alert emails from Gmail, has an LLM extract each transaction, and POSTs them to backend-service. Host cron runs it daily. The extractor can be a fine-tuned local model (served by `ollama`), with an OpenRouter model as fallback, or OpenRouter alone. See [Email-sourced bank transactions](#email-sourced-bank-transactions).
+- **ollama** — local LLM server (stock `ollama/ollama` image) for email-ingest's fine-tuned extractor, a Qwen2.5-0.5B. It loads the model file from a host folder, `./ollama/`; the model is never baked into an image, because it was trained on private mail. Only reachable on the Docker network. See [Fine-tuned local extractor](#fine-tuned-local-extractor).
 - **nginx** — reverse proxy that routes `/chat/*` → agent-service, `/summary|budget|transactions|query|classify|mcp|docs|redoc|openapi.json` → backend-service, and everything else → frontend-service. `/email-transactions` also goes to backend-service but is GET-only: anything else gets a 403, because only email-ingest writes there, directly over the Docker network. See `nginx/nginx.conf`.
 
 ## Running locally (backend-service + agent-service)
@@ -60,7 +61,7 @@ cp .env.example .env   # set OPENROUTER_API_KEY, NC_ADMIN_* vars (and GMAIL_* fo
 docker compose up --build
 ```
 
-This builds and starts six containers and exposes the whole app through nginx at **http://localhost:8502**; frontend-service, backend-service, agent-service, and Postgres are only reachable from each other over the internal `budget-network` Docker network (Postgres is additionally published on `localhost:5432` for convenience). NocoDB is an admin UI for both databases, published on its own port for local/Tailscale access only — not routed through nginx. Backend data persists in the external `budget_data` volume and agent checkpoints persist in `agent_postgres_data`. The seventh service, `email-ingest`, sits behind the `cron` profile, so `up` never starts it; run it on demand with `docker compose --profile cron run --rm email-ingest`.
+This builds and starts seven containers and exposes the whole app through nginx at **http://localhost:8502**; frontend-service, backend-service, agent-service, ollama and Postgres are only reachable from each other over the internal `budget-network` Docker network (Postgres is additionally published on `localhost:5432` for convenience). NocoDB is an admin UI for both databases, published on its own port for local/Tailscale access only — not routed through nginx. Backend data persists in the external `budget_data` volume and agent checkpoints persist in `agent_postgres_data`. The eighth service, `email-ingest`, sits behind the `cron` profile, so `up` never starts it; run it on demand with `docker compose --profile cron run --rm email-ingest`.
 
 | Service | URL |
 | --- | --- |
@@ -94,6 +95,8 @@ flowchart LR
         pg["postgres:16<br/>checkpoints"]
         vol[("budget_data volume<br/>budget.db")]
         ingest["email-ingest<br/>one-shot, cron profile"]
+        ollama["ollama<br/>fine-tuned Qwen2.5-0.5B"]
+        modeldir[("./ollama/ on host<br/>bank-extractor-q8_0.gguf")]
 
         nginx -->|"/ (default)"| frontend
         nginx -->|"/summary /budget /transactions<br/>/query /classify /mcp /docs"| backend
@@ -103,11 +106,13 @@ flowchart LR
         ingest -->|"POST /email-transactions<br/>(docker network, bypasses nginx)"| backend
         backend --> vol
         agent --> pg
+        ingest -->|"1st: local extraction"| ollama
+        modeldir -.->|"mounted read-only"| ollama
     end
 
     cron["host crontab<br/>06:00 daily"] -.->|"docker compose run --rm"| ingest
     gmail[("Gmail<br/>IMAP, read-only")] --> ingest
-    ingest <-->|"structured output"| openrouter["OpenRouter LLM"]
+    ingest <-->|"fallback (or only path if<br/>LOCAL_MODEL unset)"| openrouter["OpenRouter LLM"]
     agent <--> openrouter
 ```
 
@@ -141,17 +146,25 @@ Pi would keep running a stale ingester image.
 The Bank tab shows every transaction your bank emailed you about. It is kept
 separate from the manually curated spend in the Spend tab, so you can
 reconcile the two. The data comes from `email-ingest-service`, a short script
-that runs once a day and exits. There's no agent loop, just one LLM call per
-email:
+that runs once a day and exits. There's no agent loop, just one extraction per
+email. With `LOCAL_MODEL` set, the local fine-tuned model goes first, and
+OpenRouter only handles emails it fails on:
 
 ```mermaid
 flowchart LR
     cron["host crontab 06:00"] --> run["docker compose --profile cron<br/>run --rm email-ingest"]
-    run --> search["IMAP search (read-only)<br/>from:hdfcbank -smartstatement<br/>subject:&quot;Credit Card&quot;<br/>newer_than:2d"]
-    search --> llm["per email: LLM with_structured_output<br/>→ is_transaction, amount, direction,<br/>type, description, account, date"]
-    llm -->|"non-transactions dropped"| post["POST /email-transactions<br/>backend-service:8502"]
+    run --> search["IMAP search (read-only)<br/>HDFC + SBI Card alert queries<br/>newer_than:2d"]
+    search --> local["per email: local model via ollama<br/>(only the email text is sent)"]
+    local --> check{"valid ExtractedTxn JSON?<br/>amount + card digits<br/>present in the email?"}
+    check -->|"yes"| row["row"]
+    check -->|"no / ollama down"| remote["OpenRouter EXTRACT_MODEL<br/>with_structured_output"]
+    remote --> row
+    row -->|"non-transactions dropped<br/>date guard: body date used only<br/>if within 7 days of receipt"| post["POST /email-transactions<br/>backend-service:8502"]
     post --> table[("email_transactions<br/>UNIQUE MessageId")]
 ```
+
+Without `LOCAL_MODEL`, the local branch is skipped and every email goes
+straight to OpenRouter.
 
 - **Idempotent:** every row stores the email's `Message-ID`, and the POST is
   `INSERT OR IGNORE`. The 2-day lookback (`LOOKBACK_DAYS`) means a missed run
@@ -164,23 +177,90 @@ flowchart LR
   one of `UPI`, `Credit Card`, `Debit Card`, `Net Banking` or `Other`. A UPI
   payment made with the RuPay credit card counts as `UPI`.
 - **Penny can read it** through `run_query`, but has no tool to change it.
+- **Guarding the local model:** the local model's answer is used only if it
+  parses as `ExtractedTxn` and its amount and card digits actually appear in
+  the email (`implausible()`). That catches a small model's typical slips,
+  such as misreading `3,50,000` as `35,00,000`. Its "not a transaction"
+  verdicts are trusted, so check the logs if a real alert ever goes missing.
 
-Configuration lives in the root `.env`: `GMAIL_USER`, `GMAIL_APP_PASSWORD`,
-`OPENROUTER_API_KEY` and `EXTRACT_MODEL` (default `google/gemini-3.1-flash-lite`).
+Configuration lives in the root `.env`:
+
+| Variable | Purpose |
+|---|---|
+| `GMAIL_USER`, `GMAIL_APP_PASSWORD` | IMAP login (dedicated app password) |
+| `OPENROUTER_API_KEY`, `EXTRACT_MODEL` | OpenRouter extractor (default `google/gemini-3.1-flash-lite`; prod uses `openai/gpt-oss-20b`) |
+| `LOCAL_MODEL` | Ollama model to try first, e.g. `bank-extractor`. Empty = OpenRouter only |
+| `OLLAMA_URL` | Set by compose to `http://ollama:11434` |
+| `LOOKBACK_DAYS` | Days of mail to scan (default 2) |
+| `DRY_RUN` | `1` = extract and log rows, but don't POST |
+
 To run it locally against a natively running backend-service:
 
 ```bash
 cd email-ingest-service
 pip install -r requirements.txt
 cp .env.example .env   # fill in, BACKEND_URL=http://localhost:8502
-set -a; source .env; set +a; python src/ingest.py
+set -a; source .env; set +a; python src/ingest.py   # quote values that contain spaces (e.g. the app password)
 ```
+
+Add `DRY_RUN=1` to try it against real mail without writing anything, and
+`LOCAL_MODEL=bank-extractor` (with a local `ollama` that has the model) to
+exercise the local path.
 
 On the Pi, the crontab line is:
 
 ```
 0 6 * * * cd ~/budget-tracker && docker compose --profile cron run --rm email-ingest >> email-ingest.log 2>&1
 ```
+
+## Fine-tuned local extractor
+
+`email-extractor-finetune/` builds the small local model that email-ingest can
+use instead of OpenRouter. It's a Qwen2.5-0.5B fine-tuned with LoRA on about
+1,100 of your own alert emails plus synthetic variants. The repo holds only
+the scripts: emails, labels, adapters and model files stay in its gitignored
+`data/` folder. The full runbook is in
+[`email-extractor-finetune/README.md`](email-extractor-finetune/README.md).
+
+```mermaid
+flowchart LR
+    subgraph ds["1. Dataset (dataset/)"]
+        direction LR
+        fetch["fetch.py<br/>2 years of alerts<br/>(prod's IMAP queries)"] --> label["label.py<br/>gpt-oss-20b labels"]
+        label --> cross["crosscheck.py<br/>vs regex templates<br/>+ prod rows"]
+        cross --> review["review.py<br/>auto-fix + manual review"]
+        review --> build["build.py<br/>+ synth.py variants<br/>time-based split"]
+    end
+    subgraph tr["2. Train + package (training/, on the Mac)"]
+        direction LR
+        lora["mlx_lm.lora<br/>LoRA on Qwen2.5-0.5B"] --> evalm["evaluate.py<br/>test: last 4 weeks"]
+        evalm --> fuse["mlx_lm.fuse"] --> gguf["llama.cpp convert<br/>GGUF Q8_0, 531 MB"]
+    end
+    subgraph run["3. Serve (Pi)"]
+        direction LR
+        copy["copy GGUF to<br/>~/budget-tracker/ollama/"] --> create["ollama create<br/>bank-extractor"] --> ingest2["email-ingest<br/>LOCAL_MODEL=bank-extractor"]
+    end
+    build --> lora
+    gguf --> copy
+```
+
+| | Result |
+|---|---|
+| Test set: 64 real emails, last 4 weeks, unseen in training | 98.4% fully correct (100% on amount, direction, account and date) |
+| Prod Pi 4 (CPU only) | 12/12 correct; median 14 s per email, about 2 minutes per daily run |
+| Size | 531 MB on disk, well under 1 GB of RAM while loaded; unloaded after each run |
+
+Setting it up on the Pi (once, after a deploy that includes the `ollama` service):
+
+```bash
+scp email-extractor-finetune/data/models/bank-extractor-q8_0.gguf ollama/Modelfile mariox@<pi>:budget-tracker/ollama/
+ssh mariox@<pi> 'cd ~/budget-tracker && docker compose exec ollama ollama create bank-extractor -f /models/Modelfile'
+# then add LOCAL_MODEL=bank-extractor to the Pi's .env
+```
+
+Retrain when the banks change their alert formats. The fallback keeps
+ingestion working in the meantime, and the logs show how many emails went to
+OpenRouter.
 
 ## Pulling prod data down for local testing
 
