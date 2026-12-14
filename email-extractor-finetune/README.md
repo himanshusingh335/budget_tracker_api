@@ -77,4 +77,8 @@ Notes:
   14% of rows are fully correct. Unconstrained output validated 100% on test and valid; check it with `ExtractedTxn` and
   fall back on failure.
 - **Results:** Q8_0 through Ollama scores the same as MLX (98.4% test, 98.1% valid). The 531 MB model ran at 1.1 s/email
-  on 4 M1 CPU threads; the Pi 4 estimate is 10–20 s/email, not yet measured.
+  on 4 M1 CPU threads.
+- **Measured on the prod Pi 4** (8 GB, ollama/ollama:0.40.21 container, 2026-12-14): **12/12 exact**, median **14 s/email**
+  (max 20 s for a 480-token email), with a one-off 11 s model load. Prompt ~54 tok/s, generation ~6 tok/s. Temperature
+  went 49 → 62 °C with no throttling. A daily run of ~7 emails therefore takes about 2 minutes. The ollama image is
+  3.7 GB on disk.
