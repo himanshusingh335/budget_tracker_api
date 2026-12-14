@@ -9,7 +9,12 @@ num_layers: -1                 # adapt every layer; the model is tiny
 batch_size: 2                  # gemma (262k) / qwen (151k) vocab logits are huge: 8 emails per batch OOMs on 8 GB
 grad_accumulation_steps: 4     # effective batch 8
 iters: 2400                    # ~3 epochs over 1,613 rows at 2 per iter
-learning_rate: 2.0e-4
+learning_rate: 5.0e-5          # 2e-4 diverged on qwen (train loss 2.3 -> 9.8 in 80 steps); fine for gemma
+lr_schedule:
+  name: cosine_decay
+  warmup: 100                  # ramp up from ~0 over the first 100 steps
+  warmup_init: 1.0e-7
+  arguments: [5.0e-5, 2400, 1.0e-6]   # peak, decay steps, floor
 steps_per_report: 80
 steps_per_eval: 400
 val_batches: -1
