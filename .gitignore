@@ -52,3 +52,6 @@ logs/
 
 # Embedding model, downloaded by `python -m app.embedder`
 backend-service/models/minilm/
+
+# Local LLM weights (trained on private mail): copied to the host by hand, never committed or baked into images
+ollama/*.gguf

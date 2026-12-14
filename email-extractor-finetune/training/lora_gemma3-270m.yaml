@@ -1,0 +1,24 @@
+# LoRA fine-tune of unsloth/gemma-3-270m-it on the bank-alert dataset. Run from email-extractor-finetune/:
+#   ../.venv/bin/mlx_lm.lora -c training/lora_gemma3-270m.yaml
+model: unsloth/gemma-3-270m-it
+train: true
+data: data/final               # train/valid/test.jsonl from dataset/build.py
+fine_tune_type: lora
+mask_prompt: true              # loss only on the JSON answer, not the email
+num_layers: -1                 # adapt every layer; the model is tiny
+batch_size: 2                  # gemma (262k) / qwen (151k) vocab logits are huge: 8 emails per batch OOMs on 8 GB
+grad_accumulation_steps: 4     # effective batch 8
+iters: 2400                    # ~3 epochs over 1,613 rows at 2 per iter
+learning_rate: 2.0e-4
+steps_per_report: 80
+steps_per_eval: 400
+val_batches: -1
+max_seq_length: 1024           # longest example is ~700 tokens
+grad_checkpoint: true          # keeps memory low on the 8 GB M1
+adapter_path: data/runs/gemma3-270m/adapters   # under data/: adapters are trained on private mail, keep out of git
+save_every: 800
+seed: 7
+lora_parameters:
+  rank: 16
+  scale: 20.0
+  dropout: 0.05

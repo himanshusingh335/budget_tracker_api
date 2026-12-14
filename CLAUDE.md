@@ -9,7 +9,7 @@ This is a personal budget tracker split into independently deployed services (pl
 - **backend-service** (FastAPI, port 8502) — owns the SQLite database (`data/budget.db`, tables `budget_set` and `budget_tracker`). Exposes REST routes under `/summary`, `/budget`, `/transactions`, `/query`, `/classify`, and also mounts an MCP server at `/mcp` via `fastapi-mcp` (see `app/main.py`). Every FastAPI route that should be callable as an MCP tool must be explicitly listed in the `FastApiMCP(include_operations=[...])` call in `app/main.py`, matching the route's `operation_id`.
 - **agent-service** (FastAPI + LangGraph, port 8000) — "Penny", an OpenRouter-backed LangChain agent (`src/agent/graph.py`) that consumes backend-service's tools over MCP (`src/agent/mcp.py`, configured via `mcp_servers.json`/`mcp_servers.local.json`). Conversation state is checkpointed to Postgres (`src/agent/checkpointer.py`, `langgraph-checkpoint-postgres`). All data-mutating tools (`add_transaction`, `update_transaction`, `delete_transaction`, `add_budget`, `delete_budget`) are gated behind `HumanInTheLoopMiddleware` in `src/agent/middleware.py` — read-only tools are not. The system prompt in `graph.py` enforces response formatting (₹ currency, Indian-style digit grouping, HTML tables only, one sentence of prose).
 - **frontend-service** — static `app.html` served by nginx.
-- **email-ingest-service** — one-shot job (`src/ingest.py`), not a server. Reads HDFC bank and SBI Card alert emails from Gmail (the queries are `GMAIL_QUERIES` in `ingest.py`) over IMAP (stdlib `imaplib`, mailbox opened read-only, app password from `.env`), extracts each one with an OpenRouter model via LangChain `with_structured_output` (one call per email, no agent), and POSTs the batch to backend-service's `/email-transactions`. Lives in `docker-compose.yml` under `profiles: ["cron"]`, so `docker compose up` never starts it. On the Pi, host crontab runs `cd ~/budget-tracker && docker compose --profile cron run --rm email-ingest >> email-ingest.log 2>&1` daily at 06:00. It looks back `LOOKBACK_DAYS` (default 2), so re-runs are safe.
+- **email-ingest-service** — one-shot job (`src/ingest.py`), not a server. Reads HDFC bank and SBI Card alert emails from Gmail (the queries are `GMAIL_QUERIES` in `ingest.py`) over IMAP (stdlib `imaplib`, mailbox opened read-only, app password from `.env`), extracts each one with the local fine-tuned model `bank-extractor` on the `ollama` compose service (one call per email, no agent, no OpenRouter), and POSTs the batch to backend-service's `/email-transactions`. Lives in `docker-compose.yml` under `profiles: ["cron"]`, so `docker compose up` never starts it. On the Pi, host crontab runs `cd ~/budget-tracker && docker compose --profile cron run --rm email-ingest >> email-ingest.log 2>&1` daily at 06:00. It looks back `LOOKBACK_DAYS` (default 2), so re-runs are safe. The model is a Qwen2.5-0.5B fine-tuned in `email-extractor-finetune/`; its GGUF lives in `./ollama/` on the host (gitignored, never in an image, since it was trained on private mail). Only the email text is sent (the system prompt is in the Modelfile) and no `format`/JSON-schema constraint is used (it derails this model); instead the reply is validated against `ExtractedTxn` and checked against the email text (`implausible()`: amount and card digits must appear in it). Rejected or failed emails are logged as errors, not posted, and the job exits 1. `DRY_RUN=1` extracts without POSTing.
 - **nginx** — routes `/chat/*` → agent-service, `/summary|budget|transactions|query|classify|mcp|docs|redoc|openapi.json` → backend-service, everything else → frontend-service. `/email-transactions` also goes to backend-service but is **GET-only** (`limit_except GET`). Writes come only from email-ingest, which hits `backend-service:8502` directly on the docker network. See `nginx/nginx.conf` for the exact regex.
 
 `/summary/trend` (monthly spend vs budget for the N months ending at a given month, totalled across categories or filtered to one with `?category=`) and `/summary/averages` (average monthly spend and budget per category, plus a `Total` row; months before tracking began are dropped from the window) feed the frontend's "Trends" tab. Both return plain numbers, not ₹ strings, and are deliberately **not** in `FastApiMCP(include_operations=...)`, because Penny can get the same answers through `run_query`. They are declared before `/summary/{month}/{year}` in `summary.py`.
@@ -18,31 +18,21 @@ This is a personal budget tracker split into independently deployed services (pl
 
 Query flow for the agent: user message → agent-service → MCP tool call → backend-service route → SQLite. `query.py`'s `run_query` tool is the general-purpose escape hatch for cross-month/aggregation questions that the single-month `get_summary`/`get_budget`/`get_transactions` endpoints can't answer; it only permits `SELECT` statements (rejects any non-SELECT first token).
 
-Transaction categorization: `classify.py` lazily loads an `all-MiniLM-L6-v2` embedder plus a pre-trained scikit-learn classifier (`models/classifier.joblib`, `models/label_encoder.joblib`) to predict one of a fixed category set from free-text descriptions. The embedder (`app/embedder.py`) runs the model's int8 ONNX export through `onnxruntime` + `tokenizers`, with no torch or sentence-transformers, to keep the backend small enough for a 1 GB host. It's shared with `classifier-training/` so training and serving embed identically. Model files are downloaded to `models/minilm/` (gitignored) by `python -m app.embedder`, which the Docker build runs. The agent's system prompt instructs it to call `classify_description` automatically when a transaction is added without an explicit category.
+Transaction categorization: `classify.py` lazily loads an `all-MiniLM-L6-v2` embedder plus a pre-trained scikit-learn classifier (`models/classifier.joblib`, `models/label_encoder.joblib`) to predict one of a fixed category set from free-text descriptions. The embedder (`app/embedder.py`) runs the model's int8 ONNX export through `onnxruntime` + `tokenizers`, with no torch or sentence-transformers, to keep the backend image and its memory use small (the prod Pi has 8 GB RAM). It's shared with `classifier-training/` so training and serving embed identically. Model files are downloaded to `models/minilm/` (gitignored) by `python -m app.embedder`, which the Docker build runs. The agent's system prompt instructs it to call `classify_description` automatically when a transaction is added without an explicit category.
 
 Money formats to preserve when touching agent/formatting code: `MonthYear` is always `MM/YY` (e.g. `04/25`); transaction `Date` is `DD/MM/YY`; currency is always ₹ with Indian-style grouping (₹1,23,456.00), never "INR"/"Rs".
 
 ## Running services locally
 
-All services (and the `db_backup/` scripts) share the single root `.venv` (a conda env) — there is no per-service virtualenv. Activate it before running anything:
+Services always run as containers built locally: `docker compose up --build` (nginx on `:8502`). The root `.env` (template: `.env.example`) is the project's only env file; there are no per-service env files. email-ingest: `docker compose --profile cron run --rm -e DRY_RUN=1 email-ingest` (needs the `bank-extractor` model registered in the `ollama` service, see README).
+
+The single root `.venv` (a conda env) is for the scripts — `db_backup/`, `classifier-training/`, `email-extractor-finetune/` — and the `run-budget-tracker-api` skill's sandboxed runs; there is no per-service virtualenv:
 
 ```bash
 conda activate /Users/himanshusingh/Developer/budget-tracker/budget_tracker_api/.venv
-
-# backend-service (from backend-service/)
-pip install -r requirements.txt
-python app/main.py
-
-# agent-service (from agent-service/)
-pip install -r requirements.txt
-cp .env.example .env   # set OPENROUTER_API_KEY; for local (non-docker) runs set
-                        # MCP_CONFIG_PATH=mcp_servers.local.json to hit http://localhost:8502/mcp
-python src/main.py
 ```
 
-agent-service requires a reachable Postgres (`DATABASE_URL`) for checkpointing — `docker-compose.yml` provides one, or point at a local instance.
-
-Full stack: `docker compose up --build` (nginx on `:8502`). `docker_push.sh <tag>` builds and pushes all service images to Docker Hub (`mariox1105/budget-tracker-{backend,frontend,agent,nginx,email-ingest}`) — this is used for deploying to the Raspberry Pi.
+`docker_push.sh <tag>` builds and pushes all service images to Docker Hub (`mariox1105/budget-tracker-{backend,frontend,agent,nginx,email-ingest}`) — this is used for deploying to the Raspberry Pi.
 
 ## Data scripts
 

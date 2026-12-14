@@ -20,8 +20,8 @@ history. It reuses the shared root `.venv` — no separate install step.
 
 None beyond what's already in the repo: the root `.venv` conda env already
 has every dependency for both services installed, `backend-service/data/budget.db`
-already has real data to query, and `agent-service/.env` already has
-`OPENROUTER_API_KEY` set. Postgres must be reachable at `localhost:5432` with
+already has real data to query, and the root `.env` (the project's only env
+file) already has `OPENROUTER_API_KEY` set. Postgres must be reachable at `localhost:5432` with
 user/pass `postgres`/`postgres` — the project's own `docker-compose.yml`
 stack (run via `docker compose up`) provides this; on this machine it's
 already running in the background via OrbStack, so nothing extra is needed.
