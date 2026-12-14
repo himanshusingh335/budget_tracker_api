@@ -1,0 +1,23 @@
+# LoRA fine-tune of Qwen/Qwen2.5-0.5B-Instruct on the bank-alert dataset. Run from email-extractor-finetune/:
+#   ../.venv/bin/mlx_lm.lora -c training/lora_qwen2.5-0.5b.yaml
+model: Qwen/Qwen2.5-0.5B-Instruct
+train: true
+data: data/final               # train/valid/test.jsonl from dataset/build.py
+fine_tune_type: lora
+mask_prompt: true              # loss only on the JSON answer, not the email
+num_layers: -1                 # adapt every layer; the model is tiny
+batch_size: 8
+iters: 600                     # ~3 epochs over 1,613 rows
+learning_rate: 2.0e-4
+steps_per_report: 20
+steps_per_eval: 100
+val_batches: -1
+max_seq_length: 1024           # longest example is ~700 tokens
+grad_checkpoint: true          # keeps memory low on the 8 GB M1
+adapter_path: data/runs/qwen2.5-0.5b/adapters   # under data/: adapters are trained on private mail, keep out of git
+save_every: 200
+seed: 7
+lora_parameters:
+  rank: 16
+  scale: 20.0
+  dropout: 0.05
