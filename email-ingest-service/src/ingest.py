@@ -1,5 +1,6 @@
-"""Pull recent bank alert emails from Gmail, extract transactions with an LLM, POST them to backend-service.
+"""Pull recent bank alert emails from Gmail, extract transactions with a local LLM, POST them to backend-service.
 
+Extraction uses the fine-tuned model from email-extractor-finetune/, served by the `ollama` compose service.
 Runs once and exits (scheduled by host cron). Re-running over overlapping windows is safe: the backend
 dedupes on the email's Message-ID.
 """
@@ -18,7 +19,6 @@ from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
 import httpx
-from langchain_openrouter import ChatOpenRouter
 from pydantic import BaseModel, Field
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -29,17 +29,14 @@ logger = logging.getLogger("email-ingest")
 IST = ZoneInfo("Asia/Kolkata")
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "2"))
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8502").rstrip("/")
-EXTRACT_MODEL = os.getenv("EXTRACT_MODEL", "google/gemini-3.1-flash-lite")
-# Optional local extractor served by Ollama (the fine-tuned model from email-extractor-finetune/). When set, it is
-# tried first and EXTRACT_MODEL on OpenRouter is only the fallback. Empty = OpenRouter only (previous behaviour).
-LOCAL_MODEL = os.getenv("LOCAL_MODEL", "").strip()
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+MODEL = "bank-extractor"  # registered in Ollama from ollama/Modelfile
 # Extract and log rows but don't POST them (for testing against real mail).
 DRY_RUN = os.getenv("DRY_RUN", "").lower() not in ("", "0", "false", "no")
 MAX_BODY_CHARS = 4000
 
 # Every HDFC sender, SBI Card spend alerts, plus any "Credit Card" subject as a safety net.
-# Monthly SmartStatements are excluded up front; anything else non-transactional is rejected by the LLM.
+# Monthly SmartStatements are excluded up front; anything else non-transactional is rejected by the model.
 # SBI Card's onlinesbicard@ sender also sends OTP/login/Touch ID mails, so match the alert subject
 # ("Transaction Alert from SBI Card") to skip those without spending an LLM call.
 GMAIL_QUERIES = [
@@ -47,24 +44,6 @@ GMAIL_QUERIES = [
     f'from:onlinesbicard@sbicard.com subject:"Transaction Alert" newer_than:{LOOKBACK_DAYS}d',
     f'subject:"Credit Card" newer_than:{LOOKBACK_DAYS}d',
 ]
-
-SYSTEM_PROMPT = """You extract a single bank transaction from an Indian bank alert email.
-
-Rules:
-- If the email is not a completed debit/credit of money (e.g. statements, T&C/consent notices, OTPs,
-  security/login alerts, payment-due reminders, offers, declined transactions), set is_transaction=false
-  and leave the other fields empty.
-- amount: positive number in rupees, no sign. direction: "debit" if money left the customer, "credit" if
-  money came in (refunds, reversals and incoming transfers are credits).
-- type: "UPI" for any UPI transaction — including UPI paid via a RuPay Credit Card; "Credit Card" for card
-  swipes/online card payments; "Debit Card" for debit card or ATM use; "Net Banking" for NEFT/IMPS/RTGS/
-  net banking transfers; otherwise "Other". SBI Card alerts read "Rs.X spent on your SBI Credit Card
-  ending NNNN at MERCHANT on DD/MM/YY" — that is a "Credit Card" debit; amounts may contain commas.
-- description: the merchant or counterparty, as a human would name it. Prefer the readable name in
-  parentheses over a masked VPA (e.g. "VPA ****2648@ptybl (DroptheQ)" -> "DroptheQ"). If only a VPA is
-  given, use the VPA. Strip prefixes like "PAY*" only when the rest is clearly the merchant name.
-- account_last4: last 4 digits of the card or account the money moved through, if stated.
-- txn_date: the transaction date stated in the email body, as YYYY-MM-DD. Leave empty if not stated."""
 
 
 class ExtractedTxn(BaseModel):
@@ -167,7 +146,7 @@ def _numbers_in(text: str) -> set[float]:
 
 
 def implausible(txn: ExtractedTxn, email_text: str) -> Optional[str]:
-    """Why a local extraction shouldn't be trusted, or None. Catches the small model's worst failure modes
+    """Why an extraction shouldn't be trusted, or None. Catches a small model's worst failure modes
     (misread digit grouping, e.g. 3,50,000 -> 3500000; invented card digits) by checking against the email text."""
     if not txn.is_transaction:
         return None
@@ -180,12 +159,12 @@ def implausible(txn: ExtractedTxn, email_text: str) -> Optional[str]:
     return None
 
 
-def extract_local(client: httpx.Client, email_text: str) -> ExtractedTxn:
+def extract(client: httpx.Client, email_text: str) -> ExtractedTxn:
     # Only the email is sent: the system prompt the model was trained with is baked into its Ollama Modelfile.
     # No `format` (JSON-schema constrained decoding): it derails this fine-tuned model, which already emits
-    # valid JSON on its own; the output is validated here instead.
+    # valid JSON on its own; the output is validated against ExtractedTxn here instead.
     r = client.post(f"{OLLAMA_URL}/api/chat", json={
-        "model": LOCAL_MODEL,
+        "model": MODEL,
         "messages": [{"role": "user", "content": email_text}],
         "stream": False,
         "options": {"temperature": 0},
@@ -214,57 +193,38 @@ def to_row(msg: Message, txn: ExtractedTxn) -> dict:
 
 def main() -> int:
     user, password = os.environ["GMAIL_USER"], os.environ["GMAIL_APP_PASSWORD"]
-    remote = None  # OpenRouter client, created on first use: with LOCAL_MODEL set it may never be needed
+    ollama = httpx.Client(timeout=300)  # Pi 4 CPU: ~15 s per email, and the first call also loads the model
 
-    def remote_llm():
-        nonlocal remote
-        if remote is None:
-            remote = ChatOpenRouter(
-                model=EXTRACT_MODEL, api_key=os.environ["OPENROUTER_API_KEY"], temperature=0
-            ).with_structured_output(ExtractedTxn)
-        return remote
-
-    ollama = httpx.Client(timeout=300) if LOCAL_MODEL else None  # Pi 4 CPU: first call includes model load
-    rows, failures, used = [], 0, {"local": 0, "remote": 0}
+    rows, failures = [], 0
     for msg in fetch_messages(user, password):
         subject = str(email.header.make_header(email.header.decode_header(msg["Subject"] or "")))
         if not msg["Message-ID"]:
             logger.warning("Skipping email without Message-ID: %s", subject)
             continue
         email_text = f"From: {msg['From']}\nSubject: {subject}\n\n{body_text(msg)}"
-        txn: Optional[ExtractedTxn] = None
-        if ollama:
-            try:
-                txn = extract_local(ollama, email_text)
-                reason = implausible(txn, email_text)
-                if reason:
-                    logger.warning("Local extraction rejected (%s); falling back to %s: %s", reason, EXTRACT_MODEL, subject)
-                    txn = None
-                else:
-                    used["local"] += 1
-            except Exception as e:
-                logger.warning("Local extraction failed (%r); falling back to %s: %s", e, EXTRACT_MODEL, subject)
-        if txn is None:
-            try:
-                txn = remote_llm().invoke([("system", SYSTEM_PROMPT), ("human", email_text)])
-                used["remote"] += 1
-            except Exception:
-                failures += 1
-                logger.exception("Extraction failed for %s", subject)
-                continue
-        if not txn.is_transaction or not txn.amount or not txn.direction:
+        try:
+            txn = extract(ollama, email_text)
+        except Exception:
+            failures += 1
+            logger.exception("Extraction failed for %s", subject)
+            continue
+        reason = implausible(txn, email_text)
+        if reason:
+            # The model is deterministic, so a retry gives the same answer: this one needs a manual look.
+            failures += 1
+            logger.error("Extraction rejected (%s), not posted: %s", reason, subject)
+            continue
+        if not txn.is_transaction:
             logger.info("Not a transaction: %s", subject)
             continue
         row = to_row(msg, txn)
         logger.info("Extracted %s %s ₹%.2f %s", row["Date"], row["Type"], row["Amount"], row["Description"])
         rows.append(row)
 
-    if ollama:
-        logger.info("Extracted with local %s: %d, with %s: %d", LOCAL_MODEL, used["local"], EXTRACT_MODEL, used["remote"])
-        try:  # free the model's RAM now rather than after keep_alive
-            ollama.post(f"{OLLAMA_URL}/api/generate", json={"model": LOCAL_MODEL, "keep_alive": 0})
-        except Exception:
-            pass
+    try:  # free the model's RAM now rather than after keep_alive
+        ollama.post(f"{OLLAMA_URL}/api/generate", json={"model": MODEL, "keep_alive": 0})
+    except Exception:
+        pass
 
     if DRY_RUN:
         for row in rows:
@@ -278,7 +238,7 @@ def main() -> int:
         logger.info("No transactions to post")
 
     if failures:
-        logger.error("%d email(s) failed extraction; they will be retried on the next run", failures)
+        logger.error("%d email(s) not imported (see errors above); failed calls are retried on the next run", failures)
         return 1
     return 0
 

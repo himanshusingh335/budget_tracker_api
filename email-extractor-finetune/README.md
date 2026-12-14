@@ -1,10 +1,11 @@
 # email-extractor-finetune
 
 Fine-tune a small local model (gemma-3-270m-it / Qwen2.5-0.5B-Instruct) to do email-ingest's extraction
-(currently gpt-oss-20b on OpenRouter), so it can run on the Pi 4.
+so it runs locally on the Pi 4. email-ingest now uses this model only; gpt-oss-20b on OpenRouter is used just
+for labelling training data (`dataset/label.py`).
 
 **`data/` is gitignored and must stay that way.** It holds real bank emails. Nothing here uploads data anywhere
-except the gpt-oss labelling calls to OpenRouter, the same calls the prod job already makes.
+except the gpt-oss labelling calls to OpenRouter in `dataset/label.py`.
 
 Uses the repo's shared root `.venv`. Run everything from this folder with `../.venv/bin/python`.
 
@@ -74,8 +75,8 @@ Notes:
 - **Prompt template:** Ollama uses the Qwen chat template embedded in the GGUF, the same one used in training. The
   Modelfile's `SYSTEM` supplies the one-line system prompt, so callers send only the email.
 - **Don't pass `format` (JSON-schema constrained decoding).** It derails this model: fields come back `null`, and only
-  14% of rows are fully correct. Unconstrained output validated 100% on test and valid; check it with `ExtractedTxn` and
-  fall back on failure.
+  14% of rows are fully correct. Unconstrained output validated 100% on test and valid; email-ingest checks each reply
+  with `ExtractedTxn` and `implausible()` instead.
 - **Results:** Q8_0 through Ollama scores the same as MLX (98.4% test, 98.1% valid). The 531 MB model ran at 1.1 s/email
   on 4 M1 CPU threads.
 - **Measured on the prod Pi 4** (8 GB, ollama/ollama:0.40.21 container, 2026-12-14): **12/12 exact**, median **14 s/email**
