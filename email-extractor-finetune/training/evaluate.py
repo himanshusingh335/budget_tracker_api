@@ -28,17 +28,32 @@ def norm(field, v):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--model", default=None, help="HF id or local path (MLX backend)")
+    ap.add_argument("--ollama", default=None, help="Ollama model name, e.g. bank-extractor (Ollama backend)")
+    ap.add_argument("--ollama-host", default="http://localhost:11434")
+    ap.add_argument("--no-system", action="store_true", help="Ollama: send only the email, rely on the Modelfile SYSTEM")
+    ap.add_argument("--schema", action="store_true",
+                    help="Ollama: constrain output with the JSON schema. Off by default: it derails this model "
+                         "(fields come back null); unconstrained output already validates 100%% on test+valid")
     ap.add_argument("--adapter", default=None)
     ap.add_argument("--split", default="test", choices=["test", "valid", "holdout"])
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--run", default=None, help="name for the errors file (default: adapter's parent dir name)")
     args = ap.parse_args()
 
-    from mlx_lm import load, stream_generate
-
+    if not (args.model or args.ollama):
+        ap.error("give --model or --ollama")
     ing = ingest()
-    model, tok = load(args.model, adapter_path=args.adapter)
+    if args.ollama:
+        import httpx
+        client = httpx.Client(timeout=300)
+        # All 7 keys required (values may still be null). With only is_transaction required, Ollama's grammar
+        # lets the object close early and the model stops after "type".
+        schema = ing.ExtractedTxn.model_json_schema()
+        schema["required"] = list(schema["properties"])
+    else:
+        from mlx_lm import load, stream_generate
+        model, tok = load(args.model, adapter_path=args.adapter)
     rows = read_jsonl(FINAL / f"{args.split}.jsonl")[: args.limit]
 
     per_field = {f: 0 for f in FIELDS}
@@ -48,15 +63,27 @@ def main() -> int:
     for i, row in enumerate(rows, 1):
         msgs = row["messages"]
         want = json.loads(msgs[-1]["content"])
-        prompt = tok.apply_chat_template(msgs[:-1], add_generation_prompt=True, tokenize=False)
         t = time.perf_counter()
-        text, last = "", None
-        for last in stream_generate(model, tok, prompt, max_tokens=160):
-            text += last.text
+        if args.ollama:
+            send = msgs[1:-1] if args.no_system else msgs[:-1]
+            r = client.post(f"{args.ollama_host}/api/chat", json={
+                "model": args.ollama, "messages": send, "stream": False,
+                **({"format": schema} if args.schema else {}), "options": {"temperature": 0}})
+            r.raise_for_status()
+            data = r.json()
+            text = data["message"]["content"]
+            if data.get("eval_duration"):
+                gen_tps.append(data["eval_count"] / (data["eval_duration"] / 1e9))
+                prompt_tps.append(data.get("prompt_eval_count", 0) / max(1e-9, data.get("prompt_eval_duration", 1) / 1e9))
+        else:
+            prompt = tok.apply_chat_template(msgs[:-1], add_generation_prompt=True, tokenize=False)
+            text, last = "", None
+            for last in stream_generate(model, tok, prompt, max_tokens=160):
+                text += last.text
+            if last:
+                gen_tps.append(last.generation_tps)
+                prompt_tps.append(last.prompt_tps)
         secs.append(time.perf_counter() - t)
-        if last:
-            gen_tps.append(last.generation_tps)
-            prompt_tps.append(last.prompt_tps)
         try:
             got = ing.ExtractedTxn.model_validate_json(text.strip()).model_dump(mode="json")
         except Exception:
@@ -77,14 +104,15 @@ def main() -> int:
             print(f"  {i}/{len(rows)}", file=sys.stderr)
 
     n = len(rows)
-    run = args.run or (Path(args.adapter).parent.name if args.adapter else "base")
+    run = args.run or (f"ollama-{args.ollama}" if args.ollama else
+                       Path(args.adapter).parent.name if args.adapter else "base")
     write_jsonl(DATA / "runs" / run / f"errors_{args.split}.jsonl", errors)
     print(f"\n{run} on {args.split} ({n} emails)")
     print(f"  full row correct : {full / n:.1%}   ({n - full} wrong, {bad_json} unparseable)")
     print("  per field        : " + "  ".join(f"{f}={per_field[f] / n:.0%}" for f in FIELDS))
     print(f"  is_transaction   : precision {tp / max(1, tp + fp):.1%}  recall {tp / max(1, tp + fn):.1%}")
-    print(f"  speed (this Mac) : {statistics.mean(secs):.2f}s/email, prompt {statistics.mean(prompt_tps):.0f} tok/s, "
-          f"generate {statistics.mean(gen_tps):.0f} tok/s")
+    print(f"  speed (this Mac) : {statistics.mean(secs):.2f}s/email, prompt {statistics.mean(prompt_tps or [0]):.0f} tok/s, "
+          f"generate {statistics.mean(gen_tps):.0f} tok/s" if gen_tps else "")
     print(f"  errors -> {DATA / 'runs' / run / f'errors_{args.split}.jsonl'}")
     return 0
 

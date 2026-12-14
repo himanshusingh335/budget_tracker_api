@@ -37,5 +37,44 @@ disagreement) > gpt-oss. Then `rules.normalise` maps equivalent counterparties t
 - **train:** the rest of the real mail, plus synthetic rows (capped at 50%).
 - Synthetic rows are generated only from mail older than the test window.
 
-## Next: training (not done yet)
-`mlx_lm.lora` on the two base models, fuse the adapter, convert to GGUF, `ollama create`, then score `data/final/test.jsonl`.
+## Training
+
+```bash
+../.venv/bin/mlx_lm.lora -c training/lora_qwen2.5-0.5b.yaml      # ~70 min on an 8 GB M1
+../.venv/bin/python training/evaluate.py --model Qwen/Qwen2.5-0.5B-Instruct \
+    --adapter data/runs/qwen2.5-0.5b/adapters --split test
+```
+- **Batch size:** batch 2 with grad accumulation 4. At batch 8, the large-vocabulary output scores run out of memory.
+- **Qwen learning rate:** 5e-5 with warmup. At 2e-4 it diverged within 80 steps; gemma was fine at 2e-4.
+
+| model | test (64 real, last 4 weeks) | valid (105) |
+|---|---|---|
+| Qwen2.5-0.5B + LoRA | **98.4%** rows fully correct | 98.1% |
+| gemma-3-270m + LoRA | 96.9% (one ₹3,50,000 read as 35,00,000) | 93.3% |
+
+## Packaging for Ollama (Pi-compatible)
+
+```bash
+# 1. merge the adapter into the base weights
+../.venv/bin/mlx_lm.fuse --model Qwen/Qwen2.5-0.5B-Instruct \
+    --adapter-path data/runs/qwen2.5-0.5b/adapters --save-path data/models/qwen-extractor-fused
+# 2. mlx writes a tokenizer_config the converter can't read; the tokenizer is unchanged, so restore the originals
+cp -L ~/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/*/{tokenizer_config.json,tokenizer.json,vocab.json,merges.txt} \
+    data/models/qwen-extractor-fused/
+# 3. GGUF Q8_0 via llama.cpp's converter (in its own venv: pip install -r requirements/requirements-convert_hf_to_gguf.txt)
+python llama.cpp/convert_hf_to_gguf.py data/models/qwen-extractor-fused --outtype q8_0 \
+    --outfile data/models/bank-extractor-q8_0.gguf
+# 4. import and score
+ollama create bank-extractor -f training/Modelfile
+../.venv/bin/python training/evaluate.py --ollama bank-extractor --split test --no-system
+```
+Notes:
+- **Use GGUF, not safetensors.** Ollama >= 0.40 imports safetensors for its Mac-only MLX engine (`--quantize` only offers
+  int8/mxfp8/…), which the Pi can't run.
+- **Prompt template:** Ollama uses the Qwen chat template embedded in the GGUF, the same one used in training. The
+  Modelfile's `SYSTEM` supplies the one-line system prompt, so callers send only the email.
+- **Don't pass `format` (JSON-schema constrained decoding).** It derails this model: fields come back `null`, and only
+  14% of rows are fully correct. Unconstrained output validated 100% on test and valid; check it with `ExtractedTxn` and
+  fall back on failure.
+- **Results:** Q8_0 through Ollama scores the same as MLX (98.4% test, 98.1% valid). The 531 MB model ran at 1.1 s/email
+  on 4 M1 CPU threads; the Pi 4 estimate is 10–20 s/email, not yet measured.
