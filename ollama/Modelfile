@@ -1,0 +1,12 @@
+# Deploy-time Modelfile for the Pi's ollama service (mounted at /models). Mirrors
+# email-extractor-finetune/training/Modelfile; the GGUF sits next to this file and is gitignored.
+#   docker compose exec ollama ollama create bank-extractor -f /models/Modelfile
+FROM ./bank-extractor-q8_0.gguf
+
+# Prompt template comes from the GGUF (Qwen chat template = the training template).
+SYSTEM """Extract the bank transaction from this email as JSON."""
+
+PARAMETER temperature 0
+PARAMETER stop "<|im_end|>"
+PARAMETER num_ctx 2048
+PARAMETER num_predict 200

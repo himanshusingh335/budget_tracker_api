@@ -30,6 +30,12 @@ IST = ZoneInfo("Asia/Kolkata")
 LOOKBACK_DAYS = int(os.getenv("LOOKBACK_DAYS", "2"))
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8502").rstrip("/")
 EXTRACT_MODEL = os.getenv("EXTRACT_MODEL", "google/gemini-3.1-flash-lite")
+# Optional local extractor served by Ollama (the fine-tuned model from email-extractor-finetune/). When set, it is
+# tried first and EXTRACT_MODEL on OpenRouter is only the fallback. Empty = OpenRouter only (previous behaviour).
+LOCAL_MODEL = os.getenv("LOCAL_MODEL", "").strip()
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+# Extract and log rows but don't POST them (for testing against real mail).
+DRY_RUN = os.getenv("DRY_RUN", "").lower() not in ("", "0", "false", "no")
 MAX_BODY_CHARS = 4000
 
 # Every HDFC sender, SBI Card spend alerts, plus any "Credit Card" subject as a safety net.
@@ -147,6 +153,48 @@ def fetch_messages(user: str, password: str) -> list[Message]:
             pass
 
 
+_NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def _numbers_in(text: str) -> set[float]:
+    out = set()
+    for m in _NUMBER.finditer(text):
+        try:
+            out.add(round(float(m.group().replace(",", "")), 2))
+        except ValueError:
+            pass
+    return out
+
+
+def implausible(txn: ExtractedTxn, email_text: str) -> Optional[str]:
+    """Why a local extraction shouldn't be trusted, or None. Catches the small model's worst failure modes
+    (misread digit grouping, e.g. 3,50,000 -> 3500000; invented card digits) by checking against the email text."""
+    if not txn.is_transaction:
+        return None
+    if not txn.amount or not txn.direction:
+        return "transaction without amount/direction"
+    if round(txn.amount, 2) not in _numbers_in(email_text):
+        return f"amount {txn.amount} not found in the email"
+    if txn.account_last4 and txn.account_last4 not in email_text:
+        return f"account {txn.account_last4} not found in the email"
+    return None
+
+
+def extract_local(client: httpx.Client, email_text: str) -> ExtractedTxn:
+    # Only the email is sent: the system prompt the model was trained with is baked into its Ollama Modelfile.
+    # No `format` (JSON-schema constrained decoding): it derails this fine-tuned model, which already emits
+    # valid JSON on its own; the output is validated here instead.
+    r = client.post(f"{OLLAMA_URL}/api/chat", json={
+        "model": LOCAL_MODEL,
+        "messages": [{"role": "user", "content": email_text}],
+        "stream": False,
+        "options": {"temperature": 0},
+        "keep_alive": "2m",
+    })
+    r.raise_for_status()
+    return ExtractedTxn.model_validate_json(r.json()["message"]["content"])
+
+
 def to_row(msg: Message, txn: ExtractedTxn) -> dict:
     received = parsedate_to_datetime(msg["Date"]).astimezone(IST).date() if msg["Date"] else datetime.now(IST).date()
     # Trust the body's date only if it's plausible relative to when the alert arrived.
@@ -166,24 +214,44 @@ def to_row(msg: Message, txn: ExtractedTxn) -> dict:
 
 def main() -> int:
     user, password = os.environ["GMAIL_USER"], os.environ["GMAIL_APP_PASSWORD"]
-    llm = ChatOpenRouter(
-        model=EXTRACT_MODEL, api_key=os.environ["OPENROUTER_API_KEY"], temperature=0
-    ).with_structured_output(ExtractedTxn)
+    remote = None  # OpenRouter client, created on first use: with LOCAL_MODEL set it may never be needed
 
-    rows, failures = [], 0
+    def remote_llm():
+        nonlocal remote
+        if remote is None:
+            remote = ChatOpenRouter(
+                model=EXTRACT_MODEL, api_key=os.environ["OPENROUTER_API_KEY"], temperature=0
+            ).with_structured_output(ExtractedTxn)
+        return remote
+
+    ollama = httpx.Client(timeout=300) if LOCAL_MODEL else None  # Pi 4 CPU: first call includes model load
+    rows, failures, used = [], 0, {"local": 0, "remote": 0}
     for msg in fetch_messages(user, password):
         subject = str(email.header.make_header(email.header.decode_header(msg["Subject"] or "")))
         if not msg["Message-ID"]:
             logger.warning("Skipping email without Message-ID: %s", subject)
             continue
-        try:
-            txn: ExtractedTxn = llm.invoke(
-                [("system", SYSTEM_PROMPT), ("human", f"From: {msg['From']}\nSubject: {subject}\n\n{body_text(msg)}")]
-            )
-        except Exception:
-            failures += 1
-            logger.exception("Extraction failed for %s", subject)
-            continue
+        email_text = f"From: {msg['From']}\nSubject: {subject}\n\n{body_text(msg)}"
+        txn: Optional[ExtractedTxn] = None
+        if ollama:
+            try:
+                txn = extract_local(ollama, email_text)
+                reason = implausible(txn, email_text)
+                if reason:
+                    logger.warning("Local extraction rejected (%s); falling back to %s: %s", reason, EXTRACT_MODEL, subject)
+                    txn = None
+                else:
+                    used["local"] += 1
+            except Exception as e:
+                logger.warning("Local extraction failed (%r); falling back to %s: %s", e, EXTRACT_MODEL, subject)
+        if txn is None:
+            try:
+                txn = remote_llm().invoke([("system", SYSTEM_PROMPT), ("human", email_text)])
+                used["remote"] += 1
+            except Exception:
+                failures += 1
+                logger.exception("Extraction failed for %s", subject)
+                continue
         if not txn.is_transaction or not txn.amount or not txn.direction:
             logger.info("Not a transaction: %s", subject)
             continue
@@ -191,7 +259,18 @@ def main() -> int:
         logger.info("Extracted %s %s ₹%.2f %s", row["Date"], row["Type"], row["Amount"], row["Description"])
         rows.append(row)
 
-    if rows:
+    if ollama:
+        logger.info("Extracted with local %s: %d, with %s: %d", LOCAL_MODEL, used["local"], EXTRACT_MODEL, used["remote"])
+        try:  # free the model's RAM now rather than after keep_alive
+            ollama.post(f"{OLLAMA_URL}/api/generate", json={"model": LOCAL_MODEL, "keep_alive": 0})
+        except Exception:
+            pass
+
+    if DRY_RUN:
+        for row in rows:
+            logger.info("DRY_RUN row: %s", row)
+        logger.info("DRY_RUN: not posting %d rows", len(rows))
+    elif rows:
         resp = httpx.post(f"{BACKEND_URL}/email-transactions", json=rows, timeout=30)
         resp.raise_for_status()
         logger.info("Backend: %s", resp.json())

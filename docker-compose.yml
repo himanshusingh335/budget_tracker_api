@@ -78,9 +78,32 @@ services:
       - LOOKBACK_DAYS=${LOOKBACK_DAYS:-2}
       - BACKEND_URL=http://backend-service:8502
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      # Set LOCAL_MODEL=bank-extractor in .env to extract with the local model first (OpenRouter becomes the fallback).
+      - LOCAL_MODEL=${LOCAL_MODEL:-}
+      - OLLAMA_URL=http://ollama:11434
     depends_on:
       backend-service:
         condition: service_healthy
+      ollama:
+        condition: service_started
+    networks:
+      - budget-network
+
+  # Local LLM server for email-ingest's fine-tuned extractor (see email-extractor-finetune/README.md).
+  # The model is NOT in any image (it was trained on private mail): copy bank-extractor-q8_0.gguf into ./ollama/
+  # on the host, then register it once:
+  #   docker compose exec ollama ollama create bank-extractor -f /models/Modelfile
+  # Idle cost is small: the model is loaded only during the daily ingest run and unloaded right after.
+  ollama:
+    image: ollama/ollama:0.40.21
+    restart: unless-stopped
+    environment:
+      - OLLAMA_KEEP_ALIVE=2m
+      - OLLAMA_NUM_PARALLEL=1
+      - OLLAMA_MAX_LOADED_MODELS=1
+    volumes:
+      - ./ollama:/models:ro
+      - ollama_data:/root/.ollama
     networks:
       - budget-network
 
@@ -128,3 +151,5 @@ volumes:
     name: agent_postgres_data
   nocodb_data:
     name: nocodb_data
+  ollama_data:
+    name: ollama_data
