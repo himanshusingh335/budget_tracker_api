@@ -35,22 +35,22 @@ TEMPLATES = [
     ("hdfc_upi_debit_v1",
      re.compile(rf"Rs\.?\s?{AMT} has been debited from account (?:\*\*)?(\d{{4}}) to VPA {VPA}\s+(.*?) on (\d{{2}}-\d{{2}}-\d{{2}})\."),
      lambda m: dict(amount=_amt(m[1]), direction="debit", type="UPI", account_last4=m[2],
-                    description=_clean_name(m[4]) or m[3], txn_date=_date(m[5], "%d-%m-%y"))),
+                    description=_clean_name(m[4]) or m[3].lstrip("*"), txn_date=_date(m[5], "%d-%m-%y"))),
     # 2024-25 UPI credit: "Rs.95.00 is successfully credited to your account **4661 by VPA x@okhdfcbank NAME on 22-12-24."
     ("hdfc_upi_credit_v1",
      re.compile(rf"Rs\.?\s?{AMT} is successfully credited to your account (?:\*\*)?(\d{{4}}) by VPA {VPA}\s+(.*?) on (\d{{2}}-\d{{2}}-\d{{2}})\."),
      lambda m: dict(amount=_amt(m[1]), direction="credit", type="UPI", account_last4=m[2],
-                    description=_clean_name(m[4]) or m[3], txn_date=_date(m[5], "%d-%m-%y"))),
+                    description=_clean_name(m[4]) or m[3].lstrip("*"), txn_date=_date(m[5], "%d-%m-%y"))),
     # 2025-26 UPI debit from account: "Rs.30.00 is debited from your account ending 4661 towards VPA ***@ybl (NAME) on 10-12-26."
     ("hdfc_upi_debit_v2",
      re.compile(rf"Rs\.?\s?{AMT} (?:is|has been) debited from your account (?:ending )?(?:\*\*)?(\d{{4}}) towards VPA {VPA}\s*(?:\((.*?)\))? on (\d{{2}}-\d{{2}}-\d{{2}})"),
      lambda m: dict(amount=_amt(m[1]), direction="debit", type="UPI", account_last4=m[2],
-                    description=_clean_name(m[4] or "") or m[3], txn_date=_date(m[5], "%d-%m-%y"))),
+                    description=_clean_name(m[4] or "") or m[3].lstrip("*"), txn_date=_date(m[5], "%d-%m-%y"))),
     # UPI on RuPay credit card: "Rs.32.00 has been debited from your RuPay Credit Card (ending 2558) Paid to ***@ptybl Date: 10-12-26"
     ("hdfc_upi_rupay_cc",
-     re.compile(rf"Rs\.?\s?{AMT} has been debited from your RuPay Credit Card \(ending (\d{{4}})\) Paid to {VPA}\s*(?:\((.*?)\))?\s*Date: (\d{{2}}-\d{{2}}-\d{{2}})"),
+     re.compile(rf"Rs\.?\s?{AMT} has been debited from your RuPay Credit Card \(?(?:ending )?(\d{{4}})\)? Paid to {VPA}\s*(?:\((.*?)\))?\s*Date: (\d{{2}}-\d{{2}}-\d{{2}})"),
      lambda m: dict(amount=_amt(m[1]), direction="debit", type="UPI", account_last4=m[2],
-                    description=_clean_name(m[4] or "") or m[3], txn_date=_date(m[5], "%d-%m-%y"))),
+                    description=_clean_name(m[4] or "") or m[3].lstrip("*"), txn_date=_date(m[5], "%d-%m-%y"))),
     # 2026 UPI credit: "Rs.544.00 has been successfully credited to your HDFC Bank account ending in 4661. ... a. Date: 10-12-26 b. Sender: NAME (VPA: ...)"
     ("hdfc_upi_credit_v2",
      re.compile(rf"Rs\.?\s?{AMT} has been successfully credited to your HDFC Bank account ending in (\d{{4}})\..*?Date: (\d{{2}}-\d{{2}}-\d{{2}}) b\. Sender: (.*?)\s*\(VPA"),
@@ -60,12 +60,12 @@ TEMPLATES = [
     ("hdfc_upi_rupay_cc_v1",
      re.compile(rf"Rs\.?\s?{AMT} has been debited from your HDFC Bank RuPay Credit Card XX(\d{{4}}) to {VPA}\s+(.*?) on (\d{{2}}-\d{{2}}-\d{{2}})\."),
      lambda m: dict(amount=_amt(m[1]), direction="debit", type="UPI", account_last4=m[2],
-                    description=_clean_name(m[4]) or m[3], txn_date=_date(m[5], "%d-%m-%y"))),
+                    description=_clean_name(m[4]) or m[3].lstrip("*"), txn_date=_date(m[5], "%d-%m-%y"))),
     # 2026 UPI on RuPay CC: "Rs.120.00 is debited from your HDFC Bank RuPay Credit Card ending 2558 and credited to VPA x@y (NAME) on 09 May, 2026."
     ("hdfc_upi_rupay_cc_v3",
      re.compile(rf"Rs\.?\s?{AMT} is debited from your HDFC Bank RuPay Credit Card ending (\d{{4}}) and credited to VPA {VPA}\s*(?:\((.*?)\))? on (\d{{2}} \w{{3}}, \d{{4}})"),
      lambda m: dict(amount=_amt(m[1]), direction="debit", type="UPI", account_last4=m[2],
-                    description=_clean_name(m[4] or "") or m[3], txn_date=_date(m[5], "%d %b, %Y"))),
+                    description=_clean_name(m[4] or "") or m[3].lstrip("*"), txn_date=_date(m[5], "%d %b, %Y"))),
     # 2026 account transfer: "Rs. INR 1,00,000.00 is deducted from your account ending XX2354 and added to ... account on 12-JAN-2026."
     ("hdfc_transfer_debit",
      re.compile(rf"Rs\. INR {AMT} is deducted from your account ending XX(\d{{4}}) and added to .*? on (\d{{2}}-\w{{3}}-\d{{4}})"),

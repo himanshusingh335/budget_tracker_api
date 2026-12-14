@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 
 from common import FIELDS, FINAL, LABELS, OVERRIDES, QUEUE, RAW, ingest, read_jsonl, write_jsonl
 from synth import SYNTH
+from rules import normalise
 from templates import parse
 
 SYSTEM = "Extract the bank transaction from this email as JSON."
@@ -57,7 +58,7 @@ def main() -> None:
 
     labels = {r["message_id"]: r["label"] for r in read_jsonl(LABELS)}
     dec = {d["message_id"]: d for d in read_jsonl(OVERRIDES)}
-    queued = {q["message_id"] for q in read_jsonl(QUEUE)}
+    queue = {q["message_id"]: q for q in read_jsonl(QUEUE)}
     skipped = Counter()
     real = []
     for e in read_jsonl(RAW):
@@ -69,14 +70,16 @@ def main() -> None:
             continue
         if d and d["action"] == "fix":
             label = d["label"]
-        elif mid in queued and not d:
-            skipped["queued, undecided"] += 1
-            continue
+        elif mid in queue and not d:
+            if not queue[mid].get("autofix"):
+                skipped["queued, undecided"] += 1
+                continue
+            label = queue[mid]["autofix"]
         if label is None:
             skipped["unlabelled"] += 1
             continue
         real.append({"id": mid, "received": e["received"], "subject": e["subject"], "input": e["input"],
-                     "template": parse(e["input"])[0], "label": canonical(label)})
+                     "template": parse(e["input"])[0], "label": canonical(normalise(e["input"], label))})
 
     cutoff = (max(datetime.fromisoformat(r["received"]) for r in real) - timedelta(days=args.test_days)).isoformat()
     holdout = [r for r in real if args.holdout_template and r["template"] == args.holdout_template]

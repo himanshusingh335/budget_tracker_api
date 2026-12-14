@@ -50,12 +50,15 @@ def main() -> None:
                         reasons.append(f"template {tname} disagrees on " + ", ".join(diffs))
             elif label["is_transaction"]:
                 reasons.append("no template; gpt-oss says transaction")
+            if label["is_transaction"] and (not label.get("amount") or not label.get("direction")):
+                reasons.append("transaction without amount/direction (prod would drop it)")
             if label["is_transaction"] and any(c in e["input"] for c in ("USD ", "EUR ", "GBP ")):
                 reasons.append("foreign currency")
             if mid in prod and label["is_transaction"]:
                 p = prod[mid]
                 stats["prod_match"] += 1
-                signed = -label["amount"] if label["direction"] == "debit" else label["amount"]
+                amt = label.get("amount") or 0
+                signed = -amt if label.get("direction") == "debit" else amt
                 pdiff = [k for k, a, b in [
                     ("amount", round(float(p["Amount"]), 2), round(signed or 0, 2)),
                     ("type", p["Type"], label.get("type")),
@@ -69,8 +72,15 @@ def main() -> None:
 
         stats["queued" if reasons else "auto_accepted"] += 1
         stats["positive" if label and label["is_transaction"] else "negative"] += 1
+        # If the only problem is the regex template disagreeing with gpt-oss on fields the template determines
+        # unambiguously (it was right on every one checked by hand: gpt-oss misreads DD-MM-YY dates and returns
+        # VPAs instead of names), take the template's values without manual review.
+        autofix = None
+        if reasons and all(r.startswith(f"template {tname} disagrees") for r in reasons):
+            autofix = {**label, **tfields}
+            stats["autofixed_by_template"] += 1
         if reasons:
-            queue.append({"message_id": mid, "received": e["received"], "subject": e["subject"],
+            queue.append({"autofix": autofix,"message_id": mid, "received": e["received"], "subject": e["subject"],
                           "reasons": reasons, "template": tname, "template_fields": tfields,
                           "label": label, "prod": prod.get(mid), "input": e["input"][:1200]})
 

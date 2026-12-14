@@ -38,14 +38,16 @@ def main() -> None:
 
     queue, dec = read_jsonl(QUEUE), decisions()
     if args.cmd == "status":
-        left = [q for q in queue if q["message_id"] not in dec]
-        print(f"{len(queue)} queued, {len(queue) - len(left)} decided, {len(left)} undecided")
+        auto = [q for q in queue if q.get("autofix") and q["message_id"] not in dec]
+        left = [q for q in queue if q["message_id"] not in dec and not q.get("autofix")]
+        print(f"{len(queue)} queued: {len(queue) - len(auto) - len(left)} decided by hand, "
+              f"{len(auto)} auto-fixed from templates, {len(left)} undecided")
         return
     if args.cmd == "show":
         for q in queue:
             if args.grep and not any(args.grep in r for r in q["reasons"]):
                 continue
-            if args.undecided and q["message_id"] in dec:
+            if args.undecided and (q["message_id"] in dec or q.get("autofix")):
                 continue
             print(f"### {q['message_id']}  {q['received'][:10] if q['received'] else ''}  {q['subject'][:70]}")
             print(f"  reasons : {q['reasons']}")
