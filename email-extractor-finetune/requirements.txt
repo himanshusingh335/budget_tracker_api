@@ -1,0 +1,3 @@
+# Uses the repo's shared root .venv. Dataset scripts need only what email-ingest already uses
+# (langchain-openrouter, pydantic, httpx). Training (next step) adds:
+mlx-lm>=0.20
